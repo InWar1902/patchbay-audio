@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Look.h"
+#include "IconLibrary.h"
 
 // Une icone par module, dessinee par code dans une case de 16 x 16 (nette a toutes les tailles).
 // Un module sans dessin propre garde l'icone de sa famille (drawFamilyIcon).
@@ -49,6 +50,15 @@ inline bool drawOwnModuleIcon (juce::Graphics& g, const juce::String& kind, juce
         solid.lineTo (8.2f, 13.6f); solid.lineTo (4.2f, 10.2f); solid.lineTo (1.5f, 10.2f); solid.closeSubPath();
         lines.addCentredArc (8.2f, 8.0f, 3.2f, 3.2f, 0.0f, pi * 0.5f - 0.8f, pi * 0.5f + 0.8f, true);
         lines.addCentredArc (8.2f, 8.0f, 6.2f, 6.2f, 0.0f, pi * 0.5f - 0.85f, pi * 0.5f + 0.85f, true);
+    }
+    else if (kind == "sysvol")        // ecran d'ordinateur avec un niveau dedans
+    {
+        lines.addRoundedRectangle (1.2f, 2.0f, 13.6f, 9.6f, 1.8f);
+        line (8.0f, 11.8f, 8.0f, 14.4f);
+        line (5.0f, 14.6f, 11.0f, 14.6f);
+        solid.addRectangle (4.2f, 7.4f, 1.8f, 2.2f);
+        solid.addRectangle (7.1f, 5.8f, 1.8f, 3.8f);
+        solid.addRectangle (10.0f, 4.2f, 1.8f, 5.4f);
     }
     else if (kind == "vbanin" || kind == "vbanout")   // reseau + fleche vers le bas (recoit) ou vers le haut (envoie)
     {
@@ -203,6 +213,21 @@ inline bool drawOwnModuleIcon (juce::Graphics& g, const juce::String& kind, juce
         solid.addRoundedRectangle (1.4f, 8.8f, 3.8f, 5.8f, 1.4f);
         solid.addRoundedRectangle (10.8f, 8.8f, 3.8f, 5.8f, 1.4f);
     }
+    else if (kind == "pbmodule")      // module cree par un utilisateur : un cube
+    {
+        lines.startNewSubPath (8.0f, 1.4f);
+        for (auto p : { juce::Point<float> (14.0f, 4.7f), { 14.0f, 11.3f }, { 8.0f, 14.6f }, { 2.0f, 11.3f }, { 2.0f, 4.7f } })
+            lines.lineTo (p);
+        lines.closeSubPath();
+        line (8.0f, 8.0f, 8.0f, 14.6f);
+        line (8.0f, 8.0f, 14.0f, 4.7f);
+        line (8.0f, 8.0f, 2.0f, 4.7f);
+    }
+    else if (auto* extra = findLibraryIcon (kind))   // briques et collection libre (IconLibrary.h)
+    {
+        lines = extra->lines;
+        solid = extra->solid;
+    }
     else
         return false;
 
@@ -221,9 +246,9 @@ inline void drawModuleIcon (juce::Graphics& g, const juce::String& kind, Family 
 }
 
 // Pastille coloree avec l'icone du module (panneau de gauche, glisser-deposer, guide).
-inline void drawModuleChip (juce::Graphics& g, const juce::String& kind, Family f, juce::Rectangle<float> r)
+inline void drawModuleChip (juce::Graphics& g, const juce::String& kind, Family f, juce::Rectangle<float> r, juce::Colour custom = {})
 {
-    drawChipBackground (g, f, r);
+    drawChipBackground (g, custom.isTransparent() ? familyColour (f) : custom, r);
     drawModuleIcon (g, kind, f, r.reduced (r.getHeight() * 0.18f), juce::Colours::white.withAlpha (0.95f), 1.35f);
 }
 

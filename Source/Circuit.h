@@ -2,6 +2,7 @@
 
 #include "Catalogue.h"
 #include "PluginModule.h"
+#include "CommunityModule.h"
 #include <map>
 
 // Sauvegarde / chargement d'un circuit en XML (modules, reglages, positions, cables, vue).
@@ -92,6 +93,10 @@ inline bool loadCircuit (Graph& graph, const juce::XmlElement& xml, ViewState& v
         {
             proc = std::make_unique<PluginModule>();     // un plugin absent reste dans le circuit (le son le traverse, les cables sont gardes)
             proc->loadExtra (*e);
+        }
+        else if (kind == "pbmodule")
+        {
+            proc = CommunityModule::fromXml (*e);        // sa description voyage avec le circuit ; elle est verifiee comme un fichier recu
         }
         else
         {

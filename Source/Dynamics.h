@@ -402,7 +402,7 @@ private:
 class DynamicsPanel : public ModulePanel, private juce::Timer
 {
 public:
-    explicit DynamicsPanel (DynamicsBase& m) : mod (m), params (m)
+    explicit DynamicsPanel (DynamicsBase& m) : mod (m), params (m, false)
     {
         addAndMakeVisible (params);
         setMetrics (22, 12.0f);

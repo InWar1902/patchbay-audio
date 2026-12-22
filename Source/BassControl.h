@@ -149,7 +149,7 @@ private:
 class BassControlPanel : public ModulePanel, private juce::Timer
 {
 public:
-    explicit BassControlPanel (BassControlModule& m) : mod (m), params (m)
+    explicit BassControlPanel (BassControlModule& m) : mod (m), params (m, false)
     {
         addAndMakeVisible (params);
         setMetrics (22, 12.0f);

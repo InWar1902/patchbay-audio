@@ -391,35 +391,4 @@ private:
     std::unique_ptr<ScanThread> scanner;
 };
 
-// Sous-menu "Plugins" (un sous-menu par categorie). Les identifiants sont idBase + position dans la liste des plugins.
-inline void addPluginSubMenu (juce::PopupMenu& parent, int idBase)
-{
-    const auto& list = PluginHost::get().plugins();
-    juce::PopupMenu all, sub;
-    juce::String current;
-
-    auto flush = [&]
-    {
-        if (current.isNotEmpty())
-            all.addSubMenu (current, sub);
-        sub = juce::PopupMenu();
-    };
-
-    for (int i = 0; i < (int) list.size(); ++i)
-    {
-        const auto cat = fr (pluginCategoryKey (list[(size_t) i]).toRawUTF8());
-        if (cat != current)
-        {
-            flush();
-            current = cat;
-        }
-        sub.addItem (idBase + i, list[(size_t) i].name);
-    }
-    flush();
-
-    if (list.empty())
-        all.addItem (-1, fr ("Aucun plugin pour l'instant : menu Audio > Plugins VST3…"), false);
-    parent.addSubMenu ("Plugins", all);
-}
-
 } // namespace pb

@@ -5,7 +5,9 @@
 #include "ModuleIcons.h"
 #include "Cables.h"
 #include <map>
+#include <set>
 #include "PresetIO.h"
+#include "MenuFolders.h"
 #include <optional>
 
 // Editeur visuel du circuit : modules (boites), prises, cables, zoom, deplacement, mini-carte.
@@ -79,6 +81,7 @@ public:
     juce::Point<float> portPos (bool isOutput, int channel) const;
     juce::Rectangle<float> worldRect() const;
     Family getFamily() const { return family; }
+    juce::Colour getColour() const { return colour.isTransparent() ? familyColour (family) : colour; }
     float getShownPeak() const { return shownPeak; }
 
     void paint (juce::Graphics&) override;
@@ -87,9 +90,13 @@ public:
     void mouseUp (const juce::MouseEvent&) override;
     void mouseMove (const juce::MouseEvent&) override;
 
+    ModulePanel* getPanel() const { return controls.get(); }
+
     Graph::Node::Ptr node;
 
 private:
+    void showCommunityMenu();
+
     enum class Mode { none, moving, connecting, panning, resizing };
     static constexpr int pad = 14; // marge pour que les prises ne soient pas coupees
 
@@ -104,9 +111,11 @@ private:
     ModuleBase* module = nullptr;
     juce::String title;
     Family family = Family::tools;
+    juce::Colour colour;                     // couleur choisie par le createur du module (sinon transparent)
     std::unique_ptr<ModulePanel> controls;
     juce::ComponentDragger dragger;
     Mode mode = Mode::none;
+    juce::Point<int> dragLast;
     int bodyW = 230, ctrlY = 0, numIn = 0, numOut = 0, resizeStartW = 0;
     float resizeStartX = 0.0f, shownPeak = 0.0f, hoverAmt = 0.0f, selAmt = 0.0f, appearAmt = 1.0f;
     bool shownOff = false;
@@ -169,6 +178,10 @@ public:
     std::function<void()> onViewChanged;
     std::function<void (const juce::String&)> onHelp;   // ouvre le guide sur un module
 
+    enum class ModuleAction { edit, exportFile, explode, addPreset, info };
+    std::function<void (Graph::NodeID, ModuleAction)> onModuleAction;                 // menu d'un module cree
+    std::function<void (const std::vector<Graph::NodeID>&)> onCreateModule;           // "Creer un module avec ces boites..."
+
     // --- Contenu -----------------------------------------------------------------
     // Synchronise les boites avec le contenu du graphe audio.
     void rebuild()
@@ -194,11 +207,20 @@ public:
 
         if (selectedUid >= 0 && findCompByUid (selectedUid) == nullptr)
             selectedUid = -1;
+        for (auto it = selection.begin(); it != selection.end();)
+            it = findCompByUid (*it) == nullptr ? selection.erase (it) : std::next (it);
         syncSelection();
 
         lastSignature = computeSignature();
         content.repaint();
         minimap.repaint();
+    }
+
+    void refreshSystemVolume()                       // pour les images de demonstration
+    {
+        for (auto* c : nodeComps)
+            if (auto* p = dynamic_cast<SystemVolumePanel*> (c->getPanel()))
+                p->refresh();
     }
 
     // Apres un changement de theme ou de taille des boites.
@@ -244,7 +266,15 @@ public:
     void addModule (int catalogueIndex, juce::Point<float> world)
     {
         std::unique_ptr<ModuleBase> proc;
-        if (catalogueIndex >= pluginIndexBase)                     // un plugin VST3 de la liste
+        if (catalogueIndex >= communityIndexBase)                  // un module cree
+        {
+            const auto& mine = PbLibrary::get().entries();
+            const int k = catalogueIndex - communityIndexBase;
+            if (k >= (int) mine.size())
+                return;
+            proc = CommunityModule::fromText (mine[(size_t) k].text);
+        }
+        else if (catalogueIndex >= pluginIndexBase)                // un plugin VST3 de la liste
         {
             const auto& plugins = PluginHost::get().plugins();
             const int k = catalogueIndex - pluginIndexBase;
@@ -258,22 +288,30 @@ public:
                 return;
             proc = catalogue()[(size_t) catalogueIndex].create();
         }
+        addProcessor (std::move (proc), world);
+    }
 
+    Graph::NodeID addProcessor (std::unique_ptr<ModuleBase> proc, juce::Point<float> world)
+    {
         auto node = graph.addNode (std::move (proc));
         if (node.get() == nullptr)
-            return;
+            return {};
 
         node->properties.set ("x", snap8 ((int) world.x));
         node->properties.set ("y", snap8 ((int) world.y));
         rebuild();
         selectNode ((int) node->nodeID.uid);
+        return node->nodeID;
     }
 
-    void addModuleAtCentre (int catalogueIndex)
+    void addModuleAtCentre (int catalogueIndex) { addModule (catalogueIndex, nextCentre()); }
+    Graph::NodeID addProcessorAtCentre (std::unique_ptr<ModuleBase> proc) { return addProcessor (std::move (proc), nextCentre()); }
+
+    juce::Point<float> nextCentre()
     {
         const auto centre = screenToWorld (getLocalBounds().toFloat().getCentre());
         const float shift = 24.0f * (float) (addCounter++ % 6);
-        addModule (catalogueIndex, centre + juce::Point<float> (-100.0f + shift, -50.0f + shift));
+        return centre + juce::Point<float> (-100.0f + shift, -50.0f + shift);
     }
 
     void removeNode (Graph::NodeID id)
@@ -284,29 +322,84 @@ public:
 
     void deleteSelected()
     {
-        if (selectedUid >= 0)
-            removeNode (Graph::NodeID ((juce::uint32) selectedUid));
+        const auto all = selection;
+        for (int uid : all)
+            graph.removeNode (Graph::NodeID ((juce::uint32) uid));
+        if (! all.empty())
+            rebuild();
     }
 
     void selectNode (int uid)
     {
+        selection.clear();
         selectedUid = uid;
+        if (uid >= 0)
+            selection.insert (uid);
         syncSelection();
     }
 
-    void showAddMenu (juce::Point<float> world)
+    // Ctrl + clic : ajoute ou retire une boite de la selection.
+    void toggleSelected (int uid)
+    {
+        if (selection.erase (uid) > 0)
+            selectedUid = selection.empty() ? -1 : *selection.begin();
+        else
+        {
+            selection.insert (uid);
+            selectedUid = uid;
+        }
+        syncSelection();
+    }
+
+    bool isSelected (int uid) const { return selection.count (uid) > 0; }
+    int getNumSelected() const { return (int) selection.size(); }
+
+    std::vector<Graph::NodeID> getSelectedNodes() const
+    {
+        std::vector<Graph::NodeID> v;
+        for (int uid : selection)
+            v.push_back (Graph::NodeID ((juce::uint32) uid));
+        return v;
+    }
+
+    // Tous les effets relies a cette boite.
+    std::vector<Graph::NodeID> chainOf (Graph::NodeID id) const
+    {
+        std::vector<Graph::NodeID> all;
+        for (int i = 0; i < graph.getNumNodes(); ++i)
+            all.push_back (graph.getNode (i)->nodeID);
+        for (auto& chain : effectChains (graph, all))
+            if (std::find (chain.begin(), chain.end(), id) != chain.end())
+                return chain;
+        return {};
+    }
+
+    // Deplacement de toutes les boites choisies en meme temps.
+    void moveOthers (const NodeComponent& moved, juce::Point<int> delta)
+    {
+        for (auto* c : nodeComps)
+            if (c != &moved && isSelected ((int) c->node->nodeID.uid))
+                c->setTopLeftPosition (c->getPosition() + delta);
+    }
+
+    void storePositions()
+    {
+        for (auto* c : nodeComps)
+            if (isSelected ((int) c->node->nodeID.uid))
+            {
+                const int x = snap8 (c->getX() - kOrigin), y = snap8 (c->getY() - kOrigin);
+                c->setTopLeftPosition (kOrigin + x, kOrigin + y);
+                c->node->properties.set ("x", x);
+                c->node->properties.set ("y", y);
+            }
+    }
+
+    void showAddMenu (juce::Point<float> world, juce::PopupMenu::Options options = {})
     {
         juce::PopupMenu m;
-        for (int cat = 0; cat < numCategories; ++cat)
-        {
-            m.addSectionHeader (fr (categoryNames()[cat]));
-            for (int i : modulesInCategory (cat))
-                m.addItem (i + 1, fr (catalogue()[(size_t) i].name));
-        }
-        m.addSeparator();
-        addPluginSubMenu (m, pluginIndexBase + 1);
+        fillAddMenu (m, 1, communityIndexBase + 1, pluginIndexBase + 1);
 
-        m.showMenuAsync (juce::PopupMenu::Options(),
+        m.showMenuAsync (options,
                          [safe = juce::Component::SafePointer<GraphCanvas> (this), world] (int r)
                          {
                              if (r > 0 && safe.getComponent() != nullptr)
@@ -520,7 +613,7 @@ public:
         auto colourOf = [&] (Graph::NodeID id)
         {
             if (auto* c = findComp (id))
-                return familyColour (c->getFamily()).brighter (0.35f).interpolatedWith (t.cable, 0.35f);
+                return c->getColour().brighter (0.35f).interpolatedWith (t.cable, 0.35f);
             return t.cable;
         };
 
@@ -531,7 +624,7 @@ public:
             if (! shape || ! shape->path.getBounds().expanded (cableMargin() + 6.0f).intersects (clip))
                 continue;
 
-            const bool hot = (int) c.source.nodeID.uid == selectedUid || (int) c.destination.nodeID.uid == selectedUid;
+            const bool hot = isSelected ((int) c.source.nodeID.uid) || isSelected ((int) c.destination.nodeID.uid);
             CableLook look;
             look.from = colourOf (c.source.nodeID);
             look.to = colourOf (c.destination.nodeID);
@@ -653,7 +746,7 @@ private:
     void syncSelection()
     {
         for (auto* c : nodeComps)
-            c->setSelected ((int) c->node->nodeID.uid == selectedUid);
+            c->setSelected (isSelected ((int) c->node->nodeID.uid));
     }
 
     std::optional<juce::Point<float>> portPoint (Graph::NodeID id, bool isOutput, int channel) const
@@ -801,6 +894,7 @@ private:
     float zoom = 1.0f;
     juce::Point<float> offset; // position, dans ce composant, de l'origine du monde
     juce::Point<float> panStartMouse, panStartOffset;
+    std::set<int> selection;                                  // boites choisies ; selectedUid = la derniere
     int lastSignature = 0, selectedUid = -1, addCounter = 0, tickCount = 0;
     bool fitPending = false, halfFrame = false;
 
@@ -820,7 +914,9 @@ inline NodeComponent::NodeComponent (GraphCanvas& c, Graph::Node::Ptr n) : node 
     {
         title = module->getName();
         family = module->getFamily();
+        colour = module->customColour();
         controls = module->createPanel();
+        controls->onHeightChanged = [this] { refreshLayout(); canvas.repaintCables(); };
         addAndMakeVisible (*controls);
     }
     else
@@ -849,7 +945,8 @@ inline void NodeComponent::refreshLayout()
     bodyW = custom > 0 ? juce::jlimit (150, 1000, custom) : normalW;
     collapsed = (int) node->properties.getWithDefault ("c", 0) != 0;
 
-    const int rows = juce::jmax (1, juce::jmax (numIn, numOut));
+    const bool tool = module != nullptr && module->getRole() == Role::tool;      // pas de prise : pas de ligne pour elles
+    const int rows = tool ? 0 : juce::jmax (1, juce::jmax (numIn, numOut));
     ctrlY = m.portsTop + rows * m.portStep + 4;
     int h = ctrlY + 8;
 
@@ -930,7 +1027,7 @@ inline void NodeComponent::paint (juce::Graphics& g)
     const auto& m = metrics();
     const auto body = juce::Rectangle<float> ((float) pad, 2.0f, (float) bodyW, (float) getHeight() - 4.0f).reduced (0.5f);
     const float radius = 11.0f;
-    const auto fam = familyColour (family);
+    const auto fam = getColour();
 
     // ombre douce (plus marquee quand la boite est survolee ou selectionnee) + lueur de selection
     drawSoftShadow (g, body, radius, 9.0f, 0.55f + 0.2f * hoverAmt, juce::Colours::black, 4.0f);
@@ -959,13 +1056,14 @@ inline void NodeComponent::paint (juce::Graphics& g)
 
     // icone + titre
     const float iconSize = juce::jmin (hh - 8.0f, 20.0f);
-    drawModuleIcon (g, module != nullptr ? juce::String (module->kindId()) : juce::String(), family, { body.getX() + 8.0f, body.getY() + (hh - iconSize) * 0.5f, iconSize, iconSize },
+    drawModuleIcon (g, module != nullptr ? module->iconKind() : juce::String(), family, { body.getX() + 8.0f, body.getY() + (hh - iconSize) * 0.5f, iconSize, iconSize },
                     t.headerText.withAlpha (0.95f), 1.5f);
     g.setColour (t.headerText);
     g.setFont (juce::Font (juce::FontOptions (m.font, juce::Font::bold)));
     const bool off = node->isBypassed();
     g.setColour (off ? t.headerText.withAlpha (0.55f) : t.headerText);
-    g.drawText (title, pad + 14 + (int) iconSize, 2, bodyW - 132 - (int) iconSize, m.headerH, juce::Justification::centredLeft, true);
+    const bool tool = module != nullptr && module->getRole() == Role::tool;                // pas d'interrupteur : le titre a plus de place
+    g.drawText (title, pad + 14 + (int) iconSize, 2, bodyW - (tool ? 100 : 132) - (int) iconSize, m.headerH, juce::Justification::centredLeft, true);
 
     if (controls != nullptr)
     {
@@ -980,6 +1078,7 @@ inline void NodeComponent::paint (juce::Graphics& g)
     // interrupteur on / off, bouton des prereglages "..." et bouton d'aide "?"
     if (module != nullptr)
     {
+        if (module->getRole() != Role::tool)
         {
             const auto pz = powerZone().toFloat();
             const float cx = pz.getCentreX(), cy = body.getY() + hh * 0.5f, rr = juce::jmin (5.5f, hh * 0.25f);
@@ -1052,21 +1151,24 @@ inline void NodeComponent::paint (juce::Graphics& g)
 
     if (module != nullptr)
     {
-        // vu-metre : piste creusee + remplissage en degrade
-        const juce::Rectangle<float> r ((float) pad + 10.0f, body.getBottom() - 12.0f, (float) bodyW - 34.0f, 5.0f);
-        g.setColour (t.canvas.darker (0.2f));
-        g.fillRoundedRectangle (r, 2.5f);
-        g.setColour (juce::Colours::black.withAlpha (0.3f));
-        g.drawRoundedRectangle (r, 2.5f, 0.8f);
-
-        const float db = juce::Decibels::gainToDecibels (shownPeak, -60.0f);
-        const float f = juce::jlimit (0.0f, 1.0f, juce::jmap (db, -60.0f, 0.0f, 0.0f, 1.0f));
-        if (f > 0.005f)
+        // vu-metre : piste creusee + remplissage en degrade (un outil n'en a pas : aucun son ne le traverse)
+        if (! tool)
         {
-            const auto fill = r.withWidth (juce::jmax (5.0f, r.getWidth() * f));
-            g.setGradientFill (juce::ColourGradient (t.meterOk.darker (0.2f), r.getX(), 0.0f,
-                                                     db > -1.0f ? t.meterHot : t.meterOk.brighter (0.2f), r.getRight(), 0.0f, false));
-            g.fillRoundedRectangle (fill, 2.5f);
+            const juce::Rectangle<float> r ((float) pad + 10.0f, body.getBottom() - 12.0f, (float) bodyW - 34.0f, 5.0f);
+            g.setColour (t.canvas.darker (0.2f));
+            g.fillRoundedRectangle (r, 2.5f);
+            g.setColour (juce::Colours::black.withAlpha (0.3f));
+            g.drawRoundedRectangle (r, 2.5f, 0.8f);
+
+            const float db = juce::Decibels::gainToDecibels (shownPeak, -60.0f);
+            const float f = juce::jlimit (0.0f, 1.0f, juce::jmap (db, -60.0f, 0.0f, 0.0f, 1.0f));
+            if (f > 0.005f)
+            {
+                const auto fill = r.withWidth (juce::jmax (5.0f, r.getWidth() * f));
+                g.setGradientFill (juce::ColourGradient (t.meterOk.darker (0.2f), r.getX(), 0.0f,
+                                                         db > -1.0f ? t.meterHot : t.meterOk.brighter (0.2f), r.getRight(), 0.0f, false));
+                g.fillRoundedRectangle (fill, 2.5f);
+            }
         }
 
         // poignee de redimensionnement (coin bas droit)
@@ -1123,6 +1225,25 @@ inline void NodeComponent::showPresetMenu()
                                  else if (r == 3) mod->reload();
                                  else if (r == 2 && safe->onHelp) safe->onHelp ("plugin");
                              });
+        return;
+    }
+
+    if (mb->getRole() == Role::tool)                      // rien a enregistrer ni a partager
+    {
+        juce::PopupMenu tmenu;
+        tmenu.addItem (1, fr ("Aide sur ce module"));
+        tmenu.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea (localAreaToGlobal (menuZone())).withMinimumWidth (200),
+                             [safe = juce::Component::SafePointer<GraphCanvas> (&canvas), kind] (int r)
+                             {
+                                 if (r == 1 && safe.getComponent() != nullptr && safe->onHelp)
+                                     safe->onHelp (kind);
+                             });
+        return;
+    }
+
+    if (kind == "pbmodule")
+    {
+        showCommunityMenu();
         return;
     }
 
@@ -1276,6 +1397,54 @@ inline void NodeComponent::showPresetMenu()
                      });
 }
 
+// Menu d'un module cree : ses prereglages, puis de quoi le modifier, le partager ou le demonter.
+inline void NodeComponent::showCommunityMenu()
+{
+    auto* cm = dynamic_cast<CommunityModule*> (node->getProcessor());
+    if (cm == nullptr)
+        return;
+
+    const auto& d = cm->definition();
+    juce::PopupMenu m;
+    if (! d.presets.empty())
+    {
+        m.addSectionHeader (fr ("Préréglages"));
+        for (size_t i = 0; i < d.presets.size(); ++i)
+            m.addItem (100 + (int) i, d.presets[i].name);
+        m.addSeparator();
+    }
+    if (cm->isValid())
+    {
+        m.addItem (6, fr ("Ajouter ces réglages aux préréglages…"), ! d.controls.empty() && (int) d.presets.size() < pbm::maxPresets);
+        m.addItem (5, fr ("Réinitialiser"), ! d.controls.empty());
+        m.addSeparator();
+        m.addItem (1, fr ("Modifier ce module…"));
+        m.addItem (3, fr ("Ouvrir en boîtes séparées"), ! asSingleBlock (*cm).has_value());
+        m.addItem (4, fr ("Exporter pour partager…"));
+        m.addSeparator();
+    }
+    m.addItem (7, fr ("Fiche de ce module"));
+    m.addItem (2, fr ("Aide sur les modules créés"));
+
+    m.showMenuAsync (juce::PopupMenu::Options().withTargetScreenArea (localAreaToGlobal (menuZone())).withMinimumWidth (220),
+                     [safe = juce::Component::SafePointer<GraphCanvas> (&canvas), n = node] (int r)
+                     {
+                         auto* mod = dynamic_cast<CommunityModule*> (n->getProcessor());
+                         if (r == 0 || mod == nullptr || safe.getComponent() == nullptr)
+                             return;
+                         using Action = GraphCanvas::ModuleAction;
+                         auto act = [&] (Action a) { if (safe->onModuleAction) safe->onModuleAction (n->nodeID, a); };
+                         if (r >= 100)    mod->applyPreset (r - 100);
+                         else if (r == 1) act (Action::edit);
+                         else if (r == 2) { if (safe->onHelp) safe->onHelp ("pbmodule"); }
+                         else if (r == 3) act (Action::explode);
+                         else if (r == 4) act (Action::exportFile);
+                         else if (r == 5) mod->resetControls();
+                         else if (r == 6) act (Action::addPreset);
+                         else if (r == 7) act (Action::info);
+                     });
+}
+
 inline void NodeComponent::mouseDown (const juce::MouseEvent& e)
 {
     canvas.grabKeyboardFocus();
@@ -1284,8 +1453,19 @@ inline void NodeComponent::mouseDown (const juce::MouseEvent& e)
     {
         if (module != nullptr)
         {
+            if (! canvas.isSelected ((int) node->nodeID.uid))
+                canvas.selectNode ((int) node->nodeID.uid);
+            const bool several = canvas.getNumSelected() > 1;
+
             juce::PopupMenu m;
-            m.addItem (1, fr ("Supprimer ce module"));
+            if (several || (module->getRole() == Role::effect && isAllowedBlock (module->kindId())))
+            {
+                if (! several && canvas.chainOf (node->nodeID).size() > 1)
+                    m.addItem (6, fr ("Créer un module avec toute sa chaîne…"));
+                m.addItem (5, several ? fr ("Créer un module avec ces boîtes…") : fr ("Créer un module avec cette boîte…"));
+                m.addSeparator();
+            }
+            m.addItem (1, several ? fr ("Supprimer ces modules") : fr ("Supprimer ce module"));
             m.addItem (2, fr ("Largeur par défaut"));
             m.addItem (3, collapsed ? fr ("Déplier") : fr ("Replier"));
             m.addSeparator();
@@ -1302,7 +1482,17 @@ inline void NodeComponent::mouseDown (const juce::MouseEvent& e)
                                  }
                                  else if (r == 1)
                                  {
-                                     safe->removeNode (n->nodeID);
+                                     safe->deleteSelected();
+                                 }
+                                 else if (r == 6)
+                                 {
+                                     if (safe->onCreateModule)
+                                         safe->onCreateModule (safe->chainOf (n->nodeID));
+                                 }
+                                 else if (r == 5)
+                                 {
+                                     if (safe->onCreateModule)
+                                         safe->onCreateModule (safe->getSelectedNodes());
                                  }
                                  else if (r == 2)
                                  {
@@ -1320,7 +1510,14 @@ inline void NodeComponent::mouseDown (const juce::MouseEvent& e)
         return;
     }
 
-    canvas.selectNode ((int) node->nodeID.uid);
+    const int uid = (int) node->nodeID.uid;
+    if (e.mods.isCommandDown() && e.mods.isLeftButtonDown())      // Ctrl + clic : choisir plusieurs boites
+    {
+        canvas.toggleSelected (uid);
+        return;
+    }
+    if (! canvas.isSelected (uid))
+        canvas.selectNode (uid);
 
     if (e.mods.isMiddleButtonDown())
     {
@@ -1338,7 +1535,7 @@ inline void NodeComponent::mouseDown (const juce::MouseEvent& e)
         return;
     }
 
-    if (module != nullptr && powerZone().contains (e.getPosition()))
+    if (module != nullptr && module->getRole() != Role::tool && powerZone().contains (e.getPosition()))
     {
         node->properties.set ("off", moduleIsOff (*node) ? 0 : 1);
         canvas.applyBypassAndRefresh();
@@ -1353,7 +1550,12 @@ inline void NodeComponent::mouseDown (const juce::MouseEvent& e)
 
     if (module != nullptr && helpZone().contains (e.getPosition()))
     {
-        if (canvas.onHelp)
+        if (dynamic_cast<CommunityModule*> (module) != nullptr)
+        {
+            if (canvas.onModuleAction)
+                canvas.onModuleAction (node->nodeID, GraphCanvas::ModuleAction::info);
+        }
+        else if (canvas.onHelp)
             canvas.onHelp (module->kindId());
         return;
     }
@@ -1376,6 +1578,7 @@ inline void NodeComponent::mouseDown (const juce::MouseEvent& e)
 
     mode = Mode::moving;
     toFront (false);
+    dragLast = getPosition();
     dragger.startDraggingComponent (this, e);
 }
 
@@ -1402,6 +1605,8 @@ inline void NodeComponent::mouseDrag (const juce::MouseEvent& e)
 
         case Mode::moving:
             dragger.dragComponent (this, e, nullptr);
+            canvas.moveOthers (*this, getPosition() - dragLast);
+            dragLast = getPosition();
             canvas.repaintCables();
             break;
 
@@ -1421,10 +1626,9 @@ inline void NodeComponent::mouseUp (const juce::MouseEvent& e)
     }
     else if (finished == Mode::moving)
     {
-        const int x = snap8 (getX() - kOrigin), y = snap8 (getY() - kOrigin);
-        setTopLeftPosition (kOrigin + x, kOrigin + y);
-        node->properties.set ("x", x);
-        node->properties.set ("y", y);
+        if (! e.mouseWasDraggedSinceMouseDown())
+            canvas.selectNode ((int) node->nodeID.uid);          // simple clic : cette boite seulement
+        canvas.storePositions();
         canvas.repaintCables();
     }
 }
@@ -1488,7 +1692,7 @@ inline void MiniMap::paint (juce::Graphics& g)
     for (auto* c : canvas.getNodeComps())
     {
         const auto r = c->worldRect();
-        const auto fc = familyColour (c->getFamily());
+        const auto fc = c->getColour();
         const juce::Rectangle<float> mr (m.toMap (r.getTopLeft()), m.toMap (r.getBottomRight()));
         g.setColour (fc.withAlpha (0.85f));
         g.fillRoundedRectangle (mr, 2.5f);

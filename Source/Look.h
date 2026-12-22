@@ -16,6 +16,7 @@ inline juce::String upperFr (juce::String s)
     return s.toUpperCase().replace (juce::String (juce::CharPointer_UTF8 ("\xc3\xa9")), juce::String (juce::CharPointer_UTF8 ("\xc3\x89")))
                           .replace (juce::String (juce::CharPointer_UTF8 ("\xc3\xa8")), juce::String (juce::CharPointer_UTF8 ("\xc3\x88")))
                           .replace (juce::String (juce::CharPointer_UTF8 ("\xc3\xaa")), juce::String (juce::CharPointer_UTF8 ("\xc3\x8a")))
+                          .replace (juce::String (juce::CharPointer_UTF8 ("\xc3\xa7")), juce::String (juce::CharPointer_UTF8 ("\xc3\x87")))
                           .replace (juce::String (juce::CharPointer_UTF8 ("\xc3\xa0")), juce::String (juce::CharPointer_UTF8 ("\xc3\x80")));
 }
 
@@ -94,14 +95,15 @@ inline void drawFamilyIcon (juce::Graphics& g, Family f, juce::Rectangle<float> 
 }
 
 // Fond colore d'une pastille d'icone (l'icone elle-meme : voir ModuleIcons.h).
-inline void drawChipBackground (juce::Graphics& g, Family f, juce::Rectangle<float> r)
+inline void drawChipBackground (juce::Graphics& g, juce::Colour c, juce::Rectangle<float> r)
 {
-    const auto c = familyColour (f);
     g.setGradientFill (juce::ColourGradient (c.brighter (0.25f), r.getX(), r.getY(), c.darker (0.25f), r.getRight(), r.getBottom(), false));
     g.fillRoundedRectangle (r, r.getHeight() * 0.3f);
     g.setColour (juce::Colours::white.withAlpha (0.18f));
     g.drawRoundedRectangle (r.reduced (0.5f), r.getHeight() * 0.3f, 1.0f);
 }
+
+inline void drawChipBackground (juce::Graphics& g, Family f, juce::Rectangle<float> r) { drawChipBackground (g, familyColour (f), r); }
 
 //==============================================================================
 class PremiumLookAndFeel : public juce::LookAndFeel_V4, private juce::Timer
@@ -147,6 +149,20 @@ public:
     juce::Font getMenuBarFont (juce::MenuBarComponent&, int, const juce::String&) override { return juce::Font (juce::FontOptions (13.5f)); }
 
     //--- boutons ------------------------------------------------------------------------
+    // Bouton principal (couleur d'accent) : texte clair ou fonce selon la couleur du theme, pour rester lisible.
+    void drawButtonText (juce::Graphics& g, juce::TextButton& b, bool highlighted, bool down) override
+    {
+        const bool primary = (bool) b.getProperties().getWithDefault ("primary", false) && b.isEnabled();
+        if (! primary || b.isColourSpecified (juce::TextButton::textColourOffId))
+        {
+            LookAndFeel_V4::drawButtonText (g, b, highlighted, down);
+            return;
+        }
+        g.setColour (theme().accent.getPerceivedBrightness() < 0.55f ? juce::Colours::white : juce::Colour (0xff04211d));
+        g.setFont (getTextButtonFont (b, b.getHeight()));
+        g.drawFittedText (b.getButtonText(), b.getLocalBounds().reduced (8, 2), juce::Justification::centred, 1);
+    }
+
     void drawButtonBackground (juce::Graphics& g, juce::Button& b, const juce::Colour& bg, bool hi, bool down) override
     {
         const auto& t = theme();
@@ -302,6 +318,29 @@ public:
             return;
         }
 
+        if (style == juce::Slider::LinearVertical && s.getProperties().contains ("face"))       // curseur vertical d'un module cree
+        {
+            const auto col = s.findColour (juce::Slider::rotarySliderFillColourId);
+            const float cx = (float) x + (float) width * 0.5f, top = (float) y, bottom = (float) (y + height);
+            const float hv = animLevel (s, s.isMouseOverOrDragging() && s.isEnabled(), 0.28f);
+            g.setColour (t.canvas.darker (0.15f));
+            g.fillRoundedRectangle (cx - 3.0f, top, 6.0f, bottom - top, 3.0f);
+            g.setColour (t.textDim.withAlpha (0.3f));
+            for (int i = 0; i <= 10; ++i)
+                for (float side : { -1.0f, 1.0f })
+                    g.fillRect (cx + side * 11.0f - 3.0f, top + (bottom - top) * (float) i / 10.0f - 0.5f, 6.0f, 1.0f);
+            g.setColour (col.brighter (0.1f + 0.2f * hv));
+            g.fillRoundedRectangle (cx - 3.0f, pos, 6.0f, juce::jmax (0.0f, bottom - pos), 3.0f);
+            const juce::Rectangle<float> cap (cx - 12.0f, pos - 6.5f, 24.0f, 13.0f);
+            g.setColour (juce::Colours::black.withAlpha (0.35f));
+            g.fillRoundedRectangle (cap.translated (0.0f, 1.5f), 3.5f);
+            g.setGradientFill (juce::ColourGradient::vertical (t.control.brighter (0.35f + 0.1f * hv), cap.getY(), t.control.darker (0.15f), cap.getBottom()));
+            g.fillRoundedRectangle (cap, 3.5f);
+            g.setColour (col.brighter (0.3f));
+            g.fillRect (cap.getX() + 4.0f, cap.getCentreY() - 1.0f, cap.getWidth() - 8.0f, 2.0f);
+            return;
+        }
+
         if (style != juce::Slider::LinearHorizontal)
         {
             LookAndFeel_V4::drawLinearSlider (g, x, y, width, height, pos, minPos, maxPos, style, s);
@@ -338,6 +377,82 @@ public:
         g.drawEllipse (c.x - d * 0.5f + 0.5f, c.y - d * 0.5f + 0.5f, d - 1.0f, d - 1.0f, 1.2f);
     }
 
+    // Bouton rond : arc de la couleur du module, corps bombe, repere clair.
+    void drawRotarySlider (juce::Graphics& g, int x, int y, int width, int height, float pos, float startAngle, float endAngle, juce::Slider& s) override
+    {
+        const auto& t = theme();
+        const float size = juce::jmin (84.0f, (float) juce::jmin (width, height) - 2.0f);
+        const auto c = juce::Rectangle<int> (x, y, width, height).toFloat().getCentre();
+        const float r = size * 0.5f, angle = startAngle + pos * (endAngle - startAngle);
+        const float hv = animLevel (s, s.isMouseOverOrDragging() && s.isEnabled(), 0.28f);
+        const auto col = s.findColour (juce::Slider::rotarySliderFillColourId);
+        const juce::PathStrokeType stroke (juce::jmax (2.5f, r * 0.13f), juce::PathStrokeType::curved, juce::PathStrokeType::rounded);
+
+        const int face = (int) s.getProperties().getWithDefault ("face", 0);       // modules crees : aspect choisi par leur auteur
+        if (face == 1)                                                              // bouton ancien : graduations et repere
+        {
+            for (int i = 0; i <= 10; ++i)
+            {
+                const float a = startAngle + (float) i / 10.0f * (endAngle - startAngle);
+                g.setColour (i <= juce::roundToInt (pos * 10.0f) ? col.brighter (0.2f) : t.textDim.withAlpha (0.5f));
+                g.drawLine ({ c.getPointOnCircumference (r * 0.86f, a), c.getPointOnCircumference (r, a) }, i % 5 == 0 ? 2.0f : 1.2f);
+            }
+            const float k = r * 0.74f;
+            g.setColour (juce::Colours::black.withAlpha (0.4f));
+            g.fillEllipse (c.x - k, c.y - k + 2.0f, 2.0f * k, 2.0f * k);
+            g.setGradientFill (juce::ColourGradient (col.brighter (0.25f + 0.1f * hv), c.x - k, c.y - k, col.darker (0.55f), c.x + k, c.y + k, false));
+            g.fillEllipse (c.x - k, c.y - k, 2.0f * k, 2.0f * k);
+            g.setColour (juce::Colours::black.withAlpha (0.22f));
+            g.fillEllipse (c.x - k * 0.66f, c.y - k * 0.66f, 1.32f * k, 1.32f * k);
+            g.setColour (juce::Colours::white);
+            g.drawLine ({ c.getPointOnCircumference (k * 0.3f, angle), c.getPointOnCircumference (k * 0.95f, angle) }, 2.4f);
+            return;
+        }
+        if (face == 2)                                                              // cercle de points
+        {
+            constexpr int dots = 21;
+            for (int i = 0; i < dots; ++i)
+            {
+                const float f = (float) i / (float) (dots - 1);
+                const auto p = c.getPointOnCircumference (r - 2.5f, startAngle + f * (endAngle - startAngle));
+                const bool on = f <= pos + 0.001f && pos > 0.002f;
+                const float d = on ? 2.0f + 0.4f * hv : 1.3f;
+                g.setColour (on ? col.brighter (0.2f) : t.textDim.withAlpha (0.45f));
+                g.fillEllipse (p.x - d, p.y - d, 2.0f * d, 2.0f * d);
+            }
+            const float k = r * 0.56f;
+            g.setColour (t.control.brighter (0.15f + 0.1f * hv));
+            g.fillEllipse (c.x - k, c.y - k, 2.0f * k, 2.0f * k);
+            const auto m = c.getPointOnCircumference (k * 0.62f, angle);
+            g.setColour (col.brighter (0.3f));
+            g.fillEllipse (m.x - 2.4f, m.y - 2.4f, 4.8f, 4.8f);
+            return;
+        }
+
+        juce::Path track, value;
+        track.addCentredArc (c.x, c.y, r - 2.0f, r - 2.0f, 0.0f, startAngle, endAngle, true);
+        g.setColour (t.canvas.darker (0.15f));
+        g.strokePath (track, stroke);
+        if (pos > 0.002f)
+        {
+            value.addCentredArc (c.x, c.y, r - 2.0f, r - 2.0f, 0.0f, startAngle, angle, true);
+            g.setColour (col.withAlpha (0.18f + 0.15f * hv));
+            g.strokePath (value, juce::PathStrokeType (stroke.getStrokeThickness() + 4.0f, juce::PathStrokeType::curved, juce::PathStrokeType::rounded));
+            g.setColour (col.brighter (0.1f + 0.2f * hv));
+            g.strokePath (value, stroke);
+        }
+
+        const float b = r * 0.66f;
+        g.setColour (juce::Colours::black.withAlpha (0.35f));
+        g.fillEllipse (c.x - b, c.y - b + 1.5f, 2.0f * b, 2.0f * b);
+        g.setGradientFill (juce::ColourGradient::vertical (t.control.brighter (0.25f + 0.1f * hv), c.y - b, t.control.darker (0.2f), c.y + b));
+        g.fillEllipse (c.x - b, c.y - b, 2.0f * b, 2.0f * b);
+        g.setColour (juce::Colours::white.withAlpha (0.12f));
+        g.drawEllipse (c.x - b + 0.5f, c.y - b + 0.5f, 2.0f * b - 1.0f, 2.0f * b - 1.0f, 1.0f);
+        g.setColour (t.text);
+        g.drawLine ({ c.getPointOnCircumference (b * 0.4f, angle), c.getPointOnCircumference (b * 0.86f, angle) }, 2.2f);
+    }
+
     juce::Label* createSliderTextBox (juce::Slider& s) override
     {
         auto* l = LookAndFeel_V4::createSliderTextBox (s);
@@ -360,7 +475,7 @@ public:
                 g.drawRoundedRectangle (r, 6.0f, 1.0f);
                 g.setColour (t.text);
                 g.setFont (l.getFont());
-                g.drawText (l.getText(), l.getLocalBounds().reduced (3, 0), juce::Justification::centred, true);
+                g.drawFittedText (l.getText(), l.getLocalBounds().reduced (3, 0), juce::Justification::centred, 1, 0.7f);
                 return;
             }
         }
@@ -402,7 +517,7 @@ public:
 
     void drawPopupMenuItem (juce::Graphics& g, const juce::Rectangle<int>& area, bool isSeparator, bool isActive, bool isHighlighted,
                             bool isTicked, bool hasSubMenu, const juce::String& text, const juce::String& shortcut,
-                            const juce::Drawable*, const juce::Colour* textColour) override
+                            const juce::Drawable* icon, const juce::Colour* textColour) override
     {
         const auto& t = theme();
         if (isSeparator)
@@ -431,6 +546,11 @@ public:
             g.setColour (t.accent);
             g.fillEllipse (area.getX() + 6.0f, (float) area.getCentreY() - 2.5f, 5.0f, 5.0f);
             g.setColour (col);
+        }
+        if (icon != nullptr)
+        {
+            icon->drawWithin (g, tr.removeFromLeft (18).toFloat().withSizeKeepingCentre (18.0f, 18.0f), juce::RectanglePlacement::centred, isActive ? 1.0f : 0.4f);
+            tr.removeFromLeft (9);
         }
         g.drawText (text, tr, juce::Justification::centredLeft, true);
 

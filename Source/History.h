@@ -71,6 +71,8 @@ inline juce::String structureKey (const juce::XmlElement& xml)
         key << m->getStringAttribute ("kind") << "|" << m->getStringAttribute ("device");
         if (auto* pe = m->getChildByName ("PLUGIN"))
             key << "|" << pe->getStringAttribute ("uid") << pe->getStringAttribute ("name");
+        if (auto* pb = m->getChildByName ("PBMODULE"))
+            key << "|" << pb->getStringAttribute ("key");
         key << ";";
     }
     key << "#";

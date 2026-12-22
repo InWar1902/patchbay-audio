@@ -29,18 +29,45 @@ class ModulePanel : public juce::Component
 public:
     virtual int heightForWidth (int width) const = 0;
     virtual void setMetrics (int rowHeight, float fontSize) = 0;
+    std::function<void()> onHeightChanged;      // la boite doit se redessiner a une autre hauteur
 };
 
 class IoModule;
 
+// Bouton rond : couleur du module, valeur ecrite dessous.
+inline void styleKnob (juce::Slider& s, juce::Colour colour, float font)
+{
+    s.setColour (juce::Slider::rotarySliderFillColourId, colour);
+    s.setTextBoxStyle (juce::Slider::TextBoxBelow, false, juce::roundToInt (font * 6.0f), juce::roundToInt (font * 1.4f));
+}
+
+// Petit bouton rond a droite de quelques lignes. "b" garde la place qui reste a gauche.
+inline void layoutSideKnob (juce::Rectangle<int>& b, juce::Label& label, juce::Slider& knob, float font)
+{
+    auto r = b.removeFromRight (juce::roundToInt (font * 5.4f));
+    b.removeFromRight (6);
+    label.setBounds (r.removeFromTop (juce::roundToInt (font * 1.25f)));
+    knob.setBounds (r);
+}
+
 //==============================================================================
-// Panneau de curseurs genere automatiquement a partir des parametres d'un module.
+// Panneau genere automatiquement a partir des parametres d'un module.
+// Petit module (4 reglages au plus) : boutons ronds. Grand module : un curseur par ligne.
 class ParameterPanel : public ModulePanel
 {
 public:
-    explicit ParameterPanel (juce::AudioProcessor& proc);
+    static constexpr int maxKnobs = 4;
 
-    int heightForWidth (int) const override { return (rows.size() + (deviceCombo != nullptr ? 1 : 0)) * rowH; }
+    explicit ParameterPanel (juce::AudioProcessor& proc, bool allowKnobs = true);
+
+    int numKnobs() const { return knobs; }
+
+    int heightForWidth (int width) const override
+    {
+        if (sideKnob (width))
+            return juce::jmax (3, lines (width)) * rowH;
+        return lines (width) * rowH + (knobs > 0 ? ((knobs + columns (width) - 1) / columns (width)) * cellHeight() : 0);
+    }
 
     void setMetrics (int rowHeight, float fontSize) override
     {
@@ -54,7 +81,9 @@ public:
         {
             r->label.setFont (juce::Font (juce::FontOptions (font)));
             r->label.setColour (juce::Label::textColourId, theme().textDim);
-            if (r->slider != nullptr)
+            if (r->knob)
+                styleKnob (*r->slider, familyColour (family), font);
+            else if (r->slider != nullptr)
                 r->slider->setTextBoxStyle (juce::Slider::TextBoxRight, false, juce::roundToInt (font * 5.6f), rowH - 4);
         }
         resized();
@@ -63,9 +92,20 @@ public:
     void resized() override
     {
         auto b = getLocalBounds();
-        const int labelW = juce::roundToInt (font * 5.8f);
+        const bool side = sideKnob (getWidth());
+        const int labelW = juce::roundToInt (font * (side ? 4.2f : 5.8f));
 
-        if (deviceCombo != nullptr)
+        if (side)
+            for (auto* r : rows)
+                if (r->knob)
+                    layoutSideKnob (b, r->label, *r->slider, font);
+
+        if (deviceCombo != nullptr && side)            // nom de l'appareil sur toute la largeur, sous son titre
+        {
+            deviceLabel.setBounds (b.removeFromTop (rowH));
+            deviceCombo->setBounds (b.removeFromTop (rowH).reduced (0, 2));
+        }
+        else if (deviceCombo != nullptr)
         {
             auto line = b.removeFromTop (rowH).reduced (0, 1);
             deviceLabel.setBounds (line.removeFromLeft (labelW));
@@ -74,17 +114,40 @@ public:
 
         for (auto* r : rows)
         {
+            if (r->knob)
+                continue;
             auto line = b.removeFromTop (rowH).reduced (0, 1);
             r->label.setBounds (line.removeFromLeft (labelW));
             if (r->slider != nullptr) r->slider->setBounds (line);
             if (r->combo != nullptr)  r->combo->setBounds (line.reduced (0, 1));
         }
+
+        if (knobs > 0 && ! side)
+        {
+            const int cols = columns (b.getWidth()), w = b.getWidth() / cols;
+            int i = 0;
+            for (auto* r : rows)
+                if (r->knob)
+                {
+                    const int line = i / cols, inLine = juce::jmin (cols, knobs - line * cols);      // une ligne incomplete est centree
+                    auto cell = juce::Rectangle<int> (b.getX() + (b.getWidth() - inLine * w) / 2 + (i % cols) * w, b.getY() + line * cellHeight(), w, cellHeight()).reduced (1, 0);
+                    r->label.setBounds (cell.removeFromTop (juce::roundToInt (font * 1.5f)));
+                    r->slider->setBounds (cell.withTrimmedBottom (4));
+                    ++i;
+                }
+        }
     }
 
 private:
+    int lines (int width) const { return rows.size() - knobs + (deviceCombo == nullptr ? 0 : (sideKnob (width) ? 2 : 1)); }
+    // un seul bouton : a cote des listes, pas en dessous (sauf dans une boite tres etroite)
+    bool sideKnob (int width) const { return knobs == 1 && (rows.size() > 1 || deviceCombo != nullptr) && (float) width >= font * 14.0f; }
+    int columns (int width) const { return juce::jlimit (1, juce::jmax (1, knobs), juce::roundToInt ((float) width / (font * 4.2f))); }
+    int cellHeight() const { return juce::roundToInt (font * 3.0f + (float) rowH * 2.0f) + 6; }
+
     struct Row
     {
-        explicit Row (juce::RangedAudioParameter& p) : label ({}, p.getName (32))
+        Row (juce::RangedAudioParameter& p, bool round) : label ({}, p.getName (32)), knob (round && dynamic_cast<juce::AudioParameterChoice*> (&p) == nullptr)
         {
             if (auto* choice = dynamic_cast<juce::AudioParameterChoice*> (&p))
             {
@@ -94,15 +157,24 @@ private:
             }
             else
             {
-                slider = std::make_unique<juce::Slider> (juce::Slider::LinearHorizontal, juce::Slider::TextBoxRight);
+                slider = std::make_unique<juce::Slider> (knob ? juce::Slider::RotaryHorizontalVerticalDrag : juce::Slider::LinearHorizontal,
+                                                         knob ? juce::Slider::TextBoxBelow : juce::Slider::TextBoxRight);
+                if (knob)
+                {
+                    label.setJustificationType (juce::Justification::centred);
+                    label.setMinimumHorizontalScale (0.7f);
+                    label.setBorderSize (juce::BorderSize<int> (0));
+                }
                 sliderAttachment = std::make_unique<juce::SliderParameterAttachment> (p, *slider);
                 slider->setScrollWheelEnabled (false); // la molette sert au zoom du circuit
                 slider->setDoubleClickReturnValue (true, (double) p.convertFrom0to1 (p.getDefaultValue()));
 
                 const auto unit = p.getLabel();
-                slider->textFromValueFunction = [unit] (double v)
+                const bool whole = unit == "Hz" || (knob && (unit == "%" || (unit == "ms" && slider->getMaximum() > 100.0)));      // moins de place sous un bouton rond
+                const int decimals = whole ? 0 : (knob && slider->getMaximum() - slider->getMinimum() <= 3.0 ? 2 : 1);
+                slider->textFromValueFunction = [unit, decimals] (double v)
                 {
-                    return (unit == "Hz" ? juce::String (juce::roundToInt (v)) : juce::String (v, 1)) + " " + unit;
+                    return (decimals == 0 ? juce::String (juce::roundToInt (v)) : juce::String (v, decimals)) + " " + unit;
                 };
                 slider->valueFromTextFunction = [] (const juce::String& t) { return t.getDoubleValue(); };
                 slider->updateText();
@@ -110,6 +182,7 @@ private:
         }
 
         juce::Label label;
+        const bool knob;
         std::unique_ptr<juce::Slider> slider;
         std::unique_ptr<juce::ComboBox> combo;
         std::unique_ptr<juce::SliderParameterAttachment> sliderAttachment;
@@ -119,12 +192,14 @@ private:
     juce::OwnedArray<Row> rows;
     juce::Label deviceLabel;
     std::unique_ptr<juce::ComboBox> deviceCombo;
+    int knobs = 0;
+    Family family = Family::tools;
     int rowH = 22;
     float font = 12.0f;
 };
 
 //==============================================================================
-enum class Role { source, effect, sink };
+enum class Role { source, effect, sink, tool };      // tool : aucun son ne passe dedans, donc aucune prise
 
 class ModuleBase : public juce::AudioProcessor
 {
@@ -135,6 +210,8 @@ public:
     }
 
     virtual const char* kindId() const = 0;
+    virtual juce::String iconKind() const { return kindId(); }            // dessin de l'en-tete (voir ModuleIcons.h)
+    virtual juce::Colour customColour() const { return {}; }              // transparent = couleur de la famille
 
     // Donnees supplementaires a ecrire / lire dans le fichier de circuit (utile pour les plugins : identite + etat interne).
     virtual void saveExtra (juce::XmlElement&, bool /*withState*/) {}
@@ -169,9 +246,9 @@ public:
     bool isBusesLayoutSupported (const BusesLayout& l) const override
     {
         const auto stereo = juce::AudioChannelSet::stereo();
-        const bool inOk = (role == Role::source) ? l.getMainInputChannelSet().isDisabled()
+        const bool inOk = (role == Role::source || role == Role::tool) ? l.getMainInputChannelSet().isDisabled()
                                                  : l.getMainInputChannelSet() == stereo;
-        const bool outOk = (role == Role::sink) ? l.getMainOutputChannelSet().isDisabled()
+        const bool outOk = (role == Role::sink || role == Role::tool) ? l.getMainOutputChannelSet().isDisabled()
                                                 : l.getMainOutputChannelSet() == stereo;
         return inOk && outOk;
     }
@@ -180,8 +257,8 @@ private:
     static BusesProperties layoutFor (Role r)
     {
         BusesProperties p;
-        if (r != Role::source) p = p.withInput ("Entree", juce::AudioChannelSet::stereo(), true);
-        if (r != Role::sink)   p = p.withOutput ("Sortie", juce::AudioChannelSet::stereo(), true);
+        if (r != Role::source && r != Role::tool) p = p.withInput ("Entree", juce::AudioChannelSet::stereo(), true);
+        if (r != Role::sink && r != Role::tool)   p = p.withOutput ("Sortie", juce::AudioChannelSet::stereo(), true);
         return p;
     }
 
@@ -326,11 +403,19 @@ public:
 };
 
 //==============================================================================
-inline ParameterPanel::ParameterPanel (juce::AudioProcessor& proc)
+inline ParameterPanel::ParameterPanel (juce::AudioProcessor& proc, bool allowKnobs)
 {
     juce::String kind;
     if (auto* mb = dynamic_cast<ModuleBase*> (&proc))
+    {
         kind = mb->kindId();
+        family = mb->getFamily();
+    }
+
+    int numbers = 0;
+    for (auto* p : proc.getParameters())
+        numbers += dynamic_cast<juce::RangedAudioParameter*> (p) != nullptr && dynamic_cast<juce::AudioParameterChoice*> (p) == nullptr ? 1 : 0;
+    knobs = allowKnobs && numbers <= maxKnobs ? numbers : 0;
 
     if (auto* io = dynamic_cast<IoModule*> (&proc))
     {
@@ -373,7 +458,7 @@ inline ParameterPanel::ParameterPanel (juce::AudioProcessor& proc)
     {
         if (auto* ranged = dynamic_cast<juce::RangedAudioParameter*> (p))
         {
-            auto* r = rows.add (new Row (*ranged));
+            auto* r = rows.add (new Row (*ranged, knobs > 0));
             addAndMakeVisible (r->label);
             if (r->slider != nullptr) addAndMakeVisible (*r->slider);
             if (r->combo != nullptr)  addAndMakeVisible (*r->combo);
@@ -581,7 +666,7 @@ inline void applyBypass (Graph& graph)
         if (m == nullptr)
             continue;
 
-        const bool want = moduleIsOff (*n) || (all && m->getRole() == Role::effect);
+        const bool want = (moduleIsOff (*n) && m->getRole() != Role::tool) || (all && m->getRole() == Role::effect);
         if (n->isBypassed() != want)
             n->setBypassed (want);
     }

@@ -9,12 +9,15 @@
 #include "History.h"
 #include "Templates.h"
 #include "PluginSettings.h"
+#include "ModuleCreator.h"
+#include "ShopWindow.h"
 
 namespace pb
 {
 class MainComponent : public juce::Component,
                       public juce::MenuBarModel,
                       public juce::DragAndDropContainer,
+                      public juce::FileDragAndDropTarget,
                       private juce::Timer
 {
 public:
@@ -35,7 +38,7 @@ public:
         addAndMakeVisible (library);
         addAndMakeVisible (menuBar);
 
-        for (auto* b : { &powerButton, &addButton, &bypassButton, &zoomOutButton, &zoomInButton, &fitButton })
+        for (auto* b : { &powerButton, &addButton, &bypassButton, &shopButton, &zoomOutButton, &zoomInButton, &fitButton })
             addAndMakeVisible (*b);
         for (auto* l : { &zoomLabel, &themeLabel, &sizeLabel, &status })
             addAndMakeVisible (*l);
@@ -50,6 +53,7 @@ public:
         bypassButton.getProperties().set ("danger", true);      // rouge quand le bypass general est actif
         bypassButton.setClickingTogglesState (false);
         bypassButton.onClick = [this] { setGlobalBypass (! globalBypass().load()); };
+        shopButton.onClick = [this] { showShop(); };
         zoomOutButton.setButtonText (juce::String (juce::CharPointer_UTF8 ("\xe2\x88\x92")));
         zoomInButton.setButtonText ("+");
         zoomLabel.setJustificationType (juce::Justification::centred);
@@ -77,6 +81,8 @@ public:
                 saveSettings();
             }
         };
+        if (! testMode())
+            menuAutoClose.start();
         addButton.onClick = [this] { canvas.showAddMenuAtCentre(); };
         zoomOutButton.onClick = [this] { canvas.zoomOut(); };
         zoomInButton.onClick = [this] { canvas.zoomIn(); };
@@ -86,6 +92,12 @@ public:
         library.onAdd = [this] (int index) { canvas.addModuleAtCentre (index); };
         library.onOpenPluginSettings = [this] { showPluginSettings(); };
         library.onFoldersChanged = [this] { saveSettings(); };
+        library.onCreateModule = [this] { createBlankModule(); };
+        library.onImportModule = [this] { importModule(); };
+        library.onOpenShop = [this] { showShop(); };
+        library.onModuleMenu = [this] (int i) { showLibraryModuleMenu (i); };
+        canvas.onCreateModule = [this] (const std::vector<Graph::NodeID>& nodes) { createModule (nodes); };
+        canvas.onModuleAction = [this] (Graph::NodeID id, GraphCanvas::ModuleAction a) { moduleAction (id, a); };
         canvas.onHelp = [this] (const juce::String& kind) { showGuide (kind); };
         canvas.onViewChanged = [this] { zoomLabel.setText (juce::String (juce::roundToInt (canvas.getZoom() * 100.0f)) + " %", juce::dontSendNotification); };
 
@@ -98,6 +110,9 @@ public:
             buildDefaultCircuit();
 
         PluginHost::get().onListChanged = [this] { library.refreshPlugins(); };
+        PbLibrary::get().onChanged = [this] { library.refreshPlugins(); };
+        if (! testMode())
+            PbLibrary::get().reload();
         library.refreshPlugins();
         if (! testMode())
             PluginHost::get().startScan (false);     // au demarrage : relit en arriere-plan les plugins nouveaux ou modifies
@@ -123,6 +138,9 @@ public:
         helpWindow.reset();
         settingsWindow.reset();
         pluginSettings.reset();
+        creatorWindow.reset();
+        shopWindow.reset();
+        PbLibrary::get().onChanged = nullptr;
         PluginHost::get().onListChanged = nullptr;
         PluginHost::get().stopScan();
         deviceManager.removeAudioCallback (&engine);
@@ -277,6 +295,280 @@ public:
         canvas.requestFit();
     }
 
+    // Pour --snapshot (option "addmenu N") : menu du clic droit, N-ieme dossier ouvert.
+    void showAddMenuDemo (int folder)
+    {
+        canvas.showAddMenu ({}, juce::PopupMenu::Options().withParentComponent (this).withTargetScreenArea ({ 420, 120, 1, 1 }));
+        for (int i = 0; i < folder; ++i)
+            if (auto* menu = juce::Component::getCurrentlyModalComponent())
+                menu->keyPressed (juce::KeyPress (juce::KeyPress::downKey));
+        if (auto* menu = juce::Component::getCurrentlyModalComponent())
+            menu->keyPressed (juce::KeyPress (juce::KeyPress::rightKey));
+    }
+
+    // Pour --snapshot (option "small") : les petits modules a boutons ronds et le volume systeme.
+    void buildSmallDemo (int page)
+    {
+        graph.clear();
+        int i = 0;
+        const std::vector<const char*> first { "input", "output", "sysvol", "gain", "eq3", "stereo" }, second { "denoise", "sat", "delay", "exciter", "vbanin", "vbanout" };
+        for (auto* kind : page == 0 ? first : second)
+        {
+            auto n = graph.addNode (catalogue()[(size_t) findModuleIndex (kind)].create());
+            n->properties.set ("x", (i % 3) * 290);
+            n->properties.set ("y", (i / 3) * 220);
+            ++i;
+        }
+        canvas.rebuild();
+        setDemoView (1.15f);
+        for (int k = 0; k < 8; ++k)                 // laisse le volume systeme lire son (faux) appareil
+        {
+            juce::Thread::sleep (25);
+            canvas.refreshSystemVolume();
+        }
+    }
+
+    // Pour --snapshot (option "community") : deux modules crees, un avec des boutons ronds, un avec des curseurs, et un fichier illisible.
+    void buildCommunityDemo (float zoom)
+    {
+        buildDynamicsDemo();
+        std::vector<Graph::NodeID> all;
+        for (int i = 0; i < graph.getNumNodes(); ++i)
+            all.push_back (graph.getNode (i)->nodeID);
+        auto x = extractModule (graph, all);
+        auto first = demoModule (x.module);
+        if (auto n = replaceWithModule (graph, x.nodes, std::make_unique<CommunityModule> (first)))
+            n->properties.set ("x", 330);
+        auto second = first;
+        second.name = isFrench() ? juce::String (juce::CharPointer_UTF8 ("Podcast propre")) : "Clean podcast";
+        second.style = 1;
+        second.columns = 1;
+        second.icon = "comp";
+        second.colour = juce::Colour (0xffd946ef);
+        auto b = graph.addNode (std::make_unique<CommunityModule> (second));
+        b->properties.set ("x", 330);  b->properties.set ("y", 330);
+        auto c = graph.addNode (CommunityModule::fromText ("{}"));
+        c->properties.set ("x", 760);  c->properties.set ("y", 330);
+        for (int i = 0; i < graph.getNumNodes(); ++i)
+            if (auto* io = dynamic_cast<OutputModule*> (graph.getNode (i)->getProcessor()))
+            {
+                juce::ignoreUnused (io);
+                graph.getNode (i)->properties.set ("x", 1000);
+            }
+        canvas.rebuild();
+        if (zoom > 0.0f) canvas.setViewState ({ zoom, -300.0f * zoom, 30.0f, true });
+        else             canvas.requestFit();
+    }
+
+    // Pour --snapshot (option "chains") : le choix entre deux chaines separees.
+    std::unique_ptr<juce::AlertWindow> makeChainDemo()
+    {
+        for (size_t i = 0; i < circuitTemplates().size(); ++i)
+        {
+            loadTemplate ((int) i);
+            std::vector<Graph::NodeID> all;
+            for (int k = 0; k < graph.getNumNodes(); ++k)
+                all.push_back (graph.getNode (k)->nodeID);
+            const auto chains = effectChains (graph, all);
+            if (chains.size() > 1 && ! extractModule (graph, all).ok)
+                return std::unique_ptr<juce::AlertWindow> (makeChainChooser (chains));
+        }
+        return nullptr;
+    }
+
+    static PbModule demoModule (PbModule m)
+    {
+        m.name = isFrench() ? "Voix radio" : "Radio voice";
+        m.author = "Demo";
+        CreatorModel model (m);
+        model.suggestControls();
+        int macro = 0;
+        for (auto& r : model.rows)
+            if (r.block == 1 && r.mode == CreatorModel::own && macro++ < 2)
+                r.mode = CreatorModel::firstGroup;
+        model.groupNames[0] = isFrench() ? "Punch" : "Punch";
+        model.groupValues[0] = 0.4f;
+        return model.build();
+    }
+
+    // Pour --snapshot (option "creator N") : la fenetre de creation, page N, sur le circuit de demonstration.
+    std::unique_ptr<ModuleCreatorContent> makeCreatorDemo (int page)
+    {
+        buildDynamicsDemo();
+        std::vector<Graph::NodeID> all;
+        for (int i = 0; i < graph.getNumNodes(); ++i)
+            all.push_back (graph.getNode (i)->nodeID);
+        CreatorRequest r;
+        r.module = demoModule (extractModule (graph, all).module);
+        r.isNew = false;
+        r.canReplace = true;
+        auto c = std::make_unique<ModuleCreatorContent> (r);
+        c->setSize (980, 680);
+        c->showPage (page);
+        return c;
+    }
+
+    // Pour --snapshot (option "blank N") : creation a partir de rien. 0 vide, 1 catalogue, 2 briques, 3 code, 4 visuel, 5 code faux, 6 boutons.
+    std::unique_ptr<ModuleCreatorContent> makeBlankDemo (int step)
+    {
+        auto c = std::make_unique<ModuleCreatorContent> (CreatorRequest());
+        c->setSize (1080, 760);
+        if (step == 1)
+            c->openPicker();
+        if (step >= 2)
+        {
+            for (auto* kind : { "fx:tape", "fx:echo", "reverb" })
+                c->addBrick (kind);
+            c->settle();
+            auto& m = c->getModel().module;
+            m.name = isFrench() ? juce::String (juce::CharPointer_UTF8 ("Cassette rêveuse")) : "Dreamy tape";
+            m.icon = "cassette";
+            m.colour = juce::Colour (0xfff97316);
+            m.face = 1;
+            m.screen = 1;
+        }
+        if (step == 3 || step == 5)
+        {
+            c->addCode();
+            c->settle();
+            if (step == 5)
+            {
+                c->getCode().setText (c->getCode().getText().replace ("lowpass (y", "lopass (y"));
+                c->settle();
+            }
+        }
+        if (step == 4) c->showPage (ModuleCreatorContent::pageLook);
+        if (step == 6) c->showPage (ModuleCreatorContent::pageControls);
+        c->getLook().onChange();
+        c->settle();
+        return c;
+    }
+
+    // Controle du parcours complet (option "flow" de --snapshot), avec une bibliotheque temporaire. Renvoie "OK" ou l'etape qui echoue.
+    juce::String runModuleFlow()
+    {
+        auto& lib = PbLibrary::get();
+        const auto realFolder = lib.folder;
+        lib.folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("pb-flow-modules");
+        lib.folder.deleteRecursively();
+        const auto result = moduleFlowSteps();
+        lib.folder.deleteRecursively();
+        lib.folder = realFolder;
+        return result;
+    }
+
+    juce::String moduleFlowSteps()
+    {
+        auto created = [this]() -> Graph::NodeID
+        {
+            for (int i = 0; i < graph.getNumNodes(); ++i)
+                if (dynamic_cast<CommunityModule*> (graph.getNode (i)->getProcessor()) != nullptr)
+                    return graph.getNode (i)->nodeID;
+            return {};
+        };
+        buildDynamicsDemo();
+        history.reset();
+        std::vector<Graph::NodeID> all;
+        for (int i = 0; i < graph.getNumNodes(); ++i)
+            all.push_back (graph.getNode (i)->nodeID);
+        const auto x = extractModule (graph, all);
+        const auto m = demoModule (x.module);
+        juce::String error;
+        if (! saveNewModule (m, x, true, error) || graph.getNumNodes() != 3 || communityAt (created()) == nullptr || graph.getConnections().size() != 4)
+            return "creation " + error;
+        if (PbLibrary::get().entries().size() != 1 || libraryFileOf (*communityAt (created())) == juce::File())
+            return "bibliotheque";
+
+        communityAt (created())->setControlPosition (0, 0.9f);
+        addModulePreset (created(), "Fort");
+        auto* now = communityAt (created());
+        if (now == nullptr || now->definition().presets.size() != 1 || std::abs (now->getControlPosition (0) - 0.9f) > 0.02f
+            || PbLibrary::get().entries().size() != 1 || PbLibrary::get().entries()[0].module.presets.size() != 1 || graph.getConnections().size() != 4)
+            return "prereglage";
+
+        moduleAction (created(), GraphCanvas::ModuleAction::explode);
+        if (graph.getNumNodes() != 5 || graph.getConnections().size() != 8)
+            return "boites separees";
+        undo();
+        if (graph.getNumNodes() != 3 || communityAt (created()) == nullptr || communityAt (created())->definition().presets.size() != 1)
+            return "annuler";
+        while (history.canUndo())
+            history.undo();
+        if (graph.getNumNodes() != 5 || graph.getConnections().size() != 8)
+            return "tout annuler";
+
+        // un circuit modifie pendant que la fenetre est ouverte n'est pas remplace a tort
+        const auto y = extractModule (graph, [this] { std::vector<Graph::NodeID> v; for (int i = 0; i < graph.getNumNodes(); ++i) v.push_back (graph.getNode (i)->nodeID); return v; }());
+        graph.removeNode (y.nodes.front());
+        if (! saveNewModule (m, y, true, error) || graph.getNumNodes() != 4 || communityAt (created()) != nullptr)
+            return "circuit modifie";
+
+        // fichiers glisses sur la fenetre
+        const auto file = PbLibrary::get().folder.getSiblingFile ("pb-flow.pbmodule");
+        auto other = m;
+        other.name = "Glisse";
+        file.replaceWithText (writeModuleText (other));
+        const bool interested = isInterestedInFileDrag ({ file.getFullPathName() }) && ! isInterestedInFileDrag ({ "C:\\x.exe" });
+        const auto count = PbLibrary::get().entries().size();
+        filesDropped ({ file.getFullPathName() }, 0, 0);
+        file.deleteFile();
+        if (! interested || PbLibrary::get().entries().size() != count + 1)
+            return "fichier glisse";
+        return blankFlowSteps();
+    }
+
+    // Module cree a partir de rien : essayer, enregistrer, puis modifier le sien et celui de quelqu'un d'autre.
+    juce::String blankFlowSteps()
+    {
+        auto shelf = [] (bool shared) { juce::StringArray s; for (auto& e : PbLibrary::get().entries()) if (e.shared == shared) s.add (e.module.name); s.sort (false); return s.joinIntoString (","); };
+        if (shelf (true) != "Glisse")
+            return "dossier partage " + shelf (true);
+        const int boxes = graph.getNumNodes();
+        const auto mine = shelf (false);
+        createBlankModule();
+        auto* w = creatorWindow->content();
+        w->addBrick ("fx:tape");
+        w->settle();
+        w->getModel().module.name = "Neuf";
+        w->tryIt();
+        if (graph.getNumNodes() != boxes + 1 || communityAt (creatorNode) == nullptr)
+            return "essayer";
+        w->addBrick ("fx:echo");
+        w->settle();
+        w->tryIt();
+        auto* tried = communityAt (creatorNode);
+        if (graph.getNumNodes() != boxes + 1 || tried == nullptr || tried->definition().blocks.size() != 2)
+            return "essayer encore";
+        w->save();
+        if (graph.getNumNodes() != boxes + 1 || shelf (false) != "Neuf," + mine || libraryFileOf (*communityAt (creatorNode)) == juce::File())
+            return "enregistrer " + shelf (false) + w->getMessage();
+
+        // modifier le mien : le fichier est mis a jour, la boite du circuit aussi
+        const auto id = creatorNode;
+        moduleAction (id, GraphCanvas::ModuleAction::edit);
+        w = creatorWindow->content();
+        w->addBrick ("reverb");
+        w->settle();
+        w->save();
+        if (graph.getNumNodes() != boxes + 1 || shelf (false) != "Neuf," + mine || communityAt (creatorNode) == nullptr || communityAt (creatorNode)->definition().blocks.size() != 3)
+            return "modifier " + shelf (false) + w->getMessage();
+
+        // modifier celui d'un autre : l'original ne bouge pas, ma version va dans mes modules
+        const auto entries = PbLibrary::get().entries();
+        for (auto& e : entries)
+            if (e.shared)
+            {
+                const auto before = e.file.loadFileAsString();
+                editModule (e.module, e.file, true, {});
+                w = creatorWindow->content();
+                w->getModel().module.description = "autre";
+                w->save();
+                if (e.file.loadFileAsString() != before || shelf (true) != "Glisse" || ! shelf (false).contains ("Glisse") || graph.getNumNodes() != boxes + 1)
+                    return "modifier celui d'un autre " + shelf (false) + w->getMessage();
+            }
+        return "OK";
+    }
+
     void showDemoSound (float peak) { canvas.setDemoSound (peak); }     // pour --snapshot (option "sound")
     void openModuleFolders() { library.openAllModuleFolders(); }      // pour --snapshot (option "folders")
 
@@ -349,11 +641,17 @@ public:
         toolbarH = 52;
         auto tb = b.removeFromTop (toolbarH).reduced (12, 9);
         powerButton.setBounds (tb.removeFromLeft (96));       tb.removeFromLeft (8);
-        addButton.setBounds (tb.removeFromLeft (150));        tb.removeFromLeft (8);
-        bypassButton.setBounds (tb.removeFromLeft (84));      tb.removeFromLeft (18);
+        addButton.setBounds (tb.removeFromLeft (134));        tb.removeFromLeft (8);
+        bypassButton.setBounds (tb.removeFromLeft (80));      tb.removeFromLeft (8);
+        shopButton.setBounds (tb.removeFromLeft (84));        tb.removeFromLeft (14);
+
+        // fenetre etroite : le theme (menu Affichage), puis le texte du zoom, laissent leur place
+        const bool showTheme = getWidth() >= 1160, showZoom = getWidth() >= 1040;
+        themeBox.setVisible (showTheme);
+        zoomLabel.setVisible (showZoom);
 
         // zoom : un seul groupe arrondi
-        zoomGroup = tb.removeFromLeft (4 + 30 + 2 + 30 + 2 + 66 + 4 + 52 + 4);
+        zoomGroup = tb.removeFromLeft (4 + 30 + 2 + 30 + 2 + 66 + 4 + (showZoom ? 52 + 4 : 0));
         auto zg = zoomGroup.reduced (4, 3);
         zoomOutButton.setBounds (zg.removeFromLeft (30));     zg.removeFromLeft (2);
         zoomInButton.setBounds (zg.removeFromLeft (30));      zg.removeFromLeft (2);
@@ -361,13 +659,14 @@ public:
         zoomLabel.setBounds (zg);
 
         // a droite : theme, boites, frequence, tampon
-        const bool labels = tb.getWidth() > 680;
+        const bool labels = tb.getWidth() >= 604;
         settingsButton.setBounds (tb.removeFromRight (34));
         tb.removeFromRight (8);
         sizeBox.setBounds (tb.removeFromRight (96));
         sizeLabel.setBounds (labels ? tb.removeFromRight (50) : juce::Rectangle<int>());
         tb.removeFromRight (labels ? 10 : 6);
-        themeBox.setBounds (tb.removeFromRight (118));
+        if (showTheme)
+            themeBox.setBounds (tb.removeFromRight (118));
         themeLabel.setBounds (labels ? tb.removeFromRight (46) : juce::Rectangle<int>());
         tb.removeFromRight (14);
 
@@ -439,15 +738,13 @@ public:
             m.addSeparator();
 
             juce::PopupMenu add;
-            for (int cat = 0; cat < numCategories; ++cat)
-            {
-                add.addSectionHeader (fr (categoryNames()[cat]));
-                for (int i : modulesInCategory (cat))
-                    add.addItem (100 + i, fr (catalogue()[(size_t) i].name));
-            }
-            add.addSeparator();
-            addPluginSubMenu (add, 10000);
+            fillAddMenu (add, 100, communityIndexBase, 10000);
             m.addSubMenu (fr ("Ajouter un module"), add);
+            m.addItem (17, fr ("Créer un module…"));
+            m.addItem (15, canvas.getNumSelected() > 1 ? fr ("Créer un module avec ces boîtes…") : fr ("Créer un module avec ce circuit…"));
+            m.addItem (16, fr ("Importer un module…"));
+            m.addItem (18, fr ("Boutique de modules…"));
+            m.addSeparator();
             m.addItem (10, fr ("Supprimer la sélection"));
             m.addItem (11, fr ("Largeur par défaut de toutes les boîtes"));
         }
@@ -503,6 +800,7 @@ public:
     void menuItemSelected (int id, int) override
     {
         if (id >= 100 && id < 200)      { canvas.addModuleAtCentre (id - 100); return; }
+        if (id >= communityIndexBase)   { canvas.addModuleAtCentre (id); return; }
         if (id >= 10000)                { canvas.addModuleAtCentre (pluginIndexBase + id - 10000); return; }
         if (id >= 500 && id < 600)      { loadTemplate (id - 500); return; }
         if (id >= 200 && id < 300)      { setTheme (id - 200); return; }
@@ -520,6 +818,10 @@ public:
             case 12: undo(); break;
             case 13: redo(); break;
             case 14: clearCircuit(); break;
+            case 17: createBlankModule(); break;
+            case 15: createModuleFromSelection(); break;
+            case 16: importModule(); break;
+            case 18: showShop(); break;
             case 11: canvas.resetCustomWidths(); break;
             case 20: canvas.zoomIn(); break;
             case 21: canvas.zoomOut(); break;
@@ -679,6 +981,459 @@ private:
         pluginSettings->showWindow();
     }
 
+    //==============================================================================
+    // Modules crees (.pbmodule)
+    void warn (const juce::String& title, const juce::String& message)
+    {
+        juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::WarningIcon, title, message);
+    }
+
+    // Les boites choisies s'il y en a plusieurs, sinon tous les effets du circuit.
+    // Module cree a partir de rien : des briques, du code, ou les deux.
+    void createBlankModule()
+    {
+        if (creatorWindow != nullptr && creatorWindow->isVisible())      // un travail est deja en cours
+        {
+            creatorWindow->toFront (true);
+            return;
+        }
+        openCreator (CreatorRequest(), [this] (const PbModule& m, bool, juce::String& error)
+        {
+            juce::File file;
+            if (! PbLibrary::get().install (writeModuleText (m), error, {}, &file))
+                return false;
+            if (communityAt (creatorNode) != nullptr)
+                swapInCircuit (creatorNode, makeFromFile (file, m), false);
+            library.revealCreated (false);
+            showNotice (fr ("Module enregistré : ") + m.name + fr (". Il est à gauche, dans le dossier « Mes modules »."), 7000);
+            return true;
+        });
+    }
+
+    void createModuleFromSelection()
+    {
+        auto nodes = canvas.getSelectedNodes();
+        if (nodes.size() < 2)
+        {
+            nodes.clear();
+            for (int i = 0; i < graph.getNumNodes(); ++i)
+                nodes.push_back (graph.getNode (i)->nodeID);
+        }
+        createModule (nodes);
+    }
+
+    void createModule (const std::vector<Graph::NodeID>& nodes)
+    {
+        const auto x = extractModule (graph, nodes);
+        if (! x.ok)
+        {
+            const auto chains = effectChains (graph, nodes);        // micro et musique separes, par exemple : un module par chaine
+            if (chains.size() > 1)
+                askWhichChain (chains);
+            else
+                warn (fr ("Module impossible à créer"), x.error);
+            return;
+        }
+        CreatorRequest r;
+        r.module = x.module;
+        r.canReplace = true;
+        openCreator (r, [this, x] (const PbModule& m, bool replace, juce::String& error) { return saveNewModule (m, x, replace, error); });
+    }
+
+    void askWhichChain (const std::vector<std::vector<Graph::NodeID>>& chains)
+    {
+        auto* aw = makeChainChooser (chains);
+        aw->enterModalState (true, juce::ModalCallbackFunction::create ([aw, chains, safe = juce::Component::SafePointer<MainComponent> (this)] (int result)
+        {
+            const int i = aw->getComboBoxComponent ("chain")->getSelectedItemIndex();
+            if (result == 1 && safe.getComponent() != nullptr && i >= 0 && i < (int) chains.size())
+                safe->createModule (chains[(size_t) i]);
+        }), true);
+    }
+
+    juce::AlertWindow* makeChainChooser (const std::vector<std::vector<Graph::NodeID>>& chains)
+    {
+        auto nameOf = [this] (Graph::NodeID id) { return graph.getNodeForId (id)->getProcessor()->getName(); };
+        juce::StringArray items;
+        for (auto& c : chains)
+            items.add (juce::String (items.size() + 1) + ".  " + nameOf (c.front())
+                       + (c.size() > 1 ? " > " + juce::String (c.size() > 2 ? "... > " : "") + nameOf (c.back()) + "  (" + juce::String ((int) c.size()) + fr (" boîtes)") : juce::String()));
+
+        auto* aw = new juce::AlertWindow (fr ("Quelle chaîne mettre dans le module ?"),
+                                          fr ("Tes boîtes forment plusieurs chaînes séparées, et un module n'en contient qu'une. Tu pourras faire un autre module avec les autres."),
+                                          juce::MessageBoxIconType::NoIcon);
+        aw->addComboBox ("chain", items);
+        aw->addButton (fr ("Continuer"), 1, juce::KeyPress (juce::KeyPress::returnKey));
+        aw->addButton (fr ("Annuler"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+        return aw;
+    }
+
+    // node : boite du circuit a mettre a jour avec "Essayer" et a l'enregistrement (aucune pour un module neuf).
+    void openCreator (const CreatorRequest& r, std::function<bool (const PbModule&, bool, juce::String&)> onSave, Graph::NodeID node = {})
+    {
+        if (creatorWindow != nullptr && creatorWindow->isVisible() && creatorWindow->content() != nullptr && creatorWindow->content()->isDirty())
+        {
+            creatorWindow->toFront (true);
+            showNotice (fr ("Un module est déjà en cours de création : enregistre-le ou ferme sa fenêtre d'abord."), 6000);
+            return;
+        }
+        creatorNode = node;
+        auto content = std::make_unique<ModuleCreatorContent> (r);
+        content->onSave = std::move (onSave);
+        content->onTry = [this] (const PbModule& m) { tryModule (m); };
+        content->onFromCircuit = [safe = juce::Component::SafePointer<MainComponent> (this)]
+        {
+            juce::MessageManager::callAsync ([safe]                // plus tard : cette fenetre va etre remplacee
+            {
+                if (safe.getComponent() == nullptr)
+                    return;
+                if (safe->creatorWindow != nullptr)
+                    safe->creatorWindow->setVisible (false);
+                safe->createModuleFromSelection();
+            });
+        };
+        creatorWindow = std::make_unique<ModuleCreatorWindow> (std::move (content));
+    }
+
+    void tryModule (const PbModule& m)
+    {
+        const bool there = communityAt (creatorNode) != nullptr;
+        if (there)
+            swapInCircuit (creatorNode, std::make_unique<CommunityModule> (m), false);
+        else
+        {
+            history.capture();
+            creatorNode = canvas.addProcessorAtCentre (std::make_unique<CommunityModule> (m));
+            history.capture();
+        }
+        showNotice (there ? fr ("Module mis à jour dans le circuit.") : fr ("Module ajouté au circuit : relie-le pour l'écouter, puis clique encore sur « Essayer » après chaque changement."), 7000);
+    }
+
+    // Modifie un module du circuit, de la bibliotheque, ou des deux.
+    void editModule (const PbModule& module, const juce::File& file, bool shared, Graph::NodeID node)
+    {
+        CreatorRequest r;
+        r.module = module;
+        r.isNew = false;
+        openCreator (r, [this, file, shared, name = module.name] (const PbModule& changed, bool, juce::String& error)
+        {
+            // meme nom : le fichier est mis a jour. Nouveau nom, ou module de quelqu'un d'autre : l'original est garde, une copie va dans "Mes modules".
+            const auto target = ! shared && changed.name == name ? file : juce::File();
+            juce::File written;
+            if (! PbLibrary::get().install (writeModuleText (changed), error, target, &written))
+                return false;
+            if (communityAt (creatorNode) != nullptr)
+                swapInCircuit (creatorNode, makeFromFile (written, changed), false);
+            library.revealCreated (false);
+            showNotice (fr ("Module enregistré : ") + changed.name, 5000);
+            return true;
+        }, node);
+    }
+
+    bool saveNewModule (const PbModule& m, const PbExtraction& from, bool replace, juce::String& error)
+    {
+        juce::File file;
+        if (! PbLibrary::get().install (writeModuleText (m), error, {}, &file))
+            return false;
+
+        // le circuit a pu changer pendant que la fenetre etait ouverte : on ne remplace que si les boites sont toujours les memes
+        const auto now = replace ? extractModule (graph, from.nodes) : PbExtraction();
+        bool same = now.ok && now.nodes == from.nodes && now.module.cables.size() == from.module.cables.size();
+        for (size_t i = 0; same && i < now.module.cables.size(); ++i)
+            same = ! (now.module.cables[i] < from.module.cables[i]) && ! (from.module.cables[i] < now.module.cables[i]);
+
+        if (same)
+        {
+            history.capture();
+            auto node = replaceWithModule (graph, from.nodes, makeFromFile (file, m));
+            canvas.rebuild();
+            if (node != nullptr)
+                canvas.selectNode ((int) node->nodeID.uid);
+            history.capture();
+        }
+        library.revealCreated (false);
+        showNotice (fr ("Module enregistré : ") + m.name + fr (". Il est à gauche, dans le dossier « Mes modules »."), 7000);
+        return true;
+    }
+
+    static std::unique_ptr<CommunityModule> makeFromFile (const juce::File& file, const PbModule& fallback)
+    {
+        for (auto& e : PbLibrary::get().entries())
+            if (e.file == file)
+                return CommunityModule::fromText (e.text);
+        return std::make_unique<CommunityModule> (fallback);
+    }
+
+    // Fichier de la bibliotheque dont vient un module du circuit (s'il y est encore).
+    static juce::File libraryFileOf (const CommunityModule& m)
+    {
+        for (auto& e : PbLibrary::get().entries())
+            if (e.text == m.definitionText())
+                return e.file;
+        return {};
+    }
+
+    CommunityModule* communityAt (Graph::NodeID id) const
+    {
+        auto n = graph.getNodeForId (id);
+        return n != nullptr ? dynamic_cast<CommunityModule*> (n->getProcessor()) : nullptr;
+    }
+
+    void swapInCircuit (Graph::NodeID id, std::unique_ptr<CommunityModule> fresh, bool keepPositions)
+    {
+        history.capture();
+        const bool followed = id == creatorNode;
+        auto node = swapModule (graph, id, std::move (fresh), keepPositions);
+        canvas.rebuild();
+        if (node != nullptr)
+            canvas.selectNode ((int) node->nodeID.uid);
+        if (followed && node != nullptr)
+            creatorNode = node->nodeID;
+        history.capture();
+    }
+
+    void moduleAction (Graph::NodeID id, GraphCanvas::ModuleAction action)
+    {
+        using Action = GraphCanvas::ModuleAction;
+        auto* m = communityAt (id);
+        if (m == nullptr)
+            return;
+
+        if (action == Action::info)
+        {
+            const auto& d = m->definition();
+            juce::String text;
+            if (! m->isValid())
+                text = m->error();
+            else
+            {
+                if (d.author.isNotEmpty())      text << fr ("Auteur : ") << d.author << "\n";
+                if (d.moduleVersion.isNotEmpty()) text << fr ("Version : ") << d.moduleVersion << "\n";
+                if (d.licence.isNotEmpty())     text << fr ("Licence : ") << fr (d.licence.toRawUTF8()) << "\n";
+                if (d.description.isNotEmpty()) text << "\n" << d.description;
+            }
+            juce::AlertWindow::showMessageBoxAsync (juce::MessageBoxIconType::InfoIcon, d.name, text);
+        }
+        else if (action == Action::explode)
+        {
+            history.capture();
+            if (explodeModule (graph, id))
+                showNotice (fr ("Module ouvert en boîtes séparées (Ctrl+Z pour annuler)."), 5000);
+            canvas.rebuild();
+            history.capture();
+        }
+        else if (action == Action::exportFile)
+        {
+            exportModule (m->definition());
+        }
+        else if (action == Action::edit)
+        {
+            const auto file = libraryFileOf (*m);
+            editModule (m->definition(), file, file.isAChildOf (PbLibrary::get().sharedFolder()), id);
+        }
+        else if (action == Action::addPreset)
+        {
+            auto* aw = new juce::AlertWindow (fr ("Ajouter un préréglage au module"), fr ("Donne un nom à ces réglages :"), juce::MessageBoxIconType::NoIcon);
+            aw->addTextEditor ("name", {}, {});
+            aw->addButton (fr ("Enregistrer"), 1, juce::KeyPress (juce::KeyPress::returnKey));
+            aw->addButton (fr ("Annuler"), 0, juce::KeyPress (juce::KeyPress::escapeKey));
+            aw->enterModalState (true, juce::ModalCallbackFunction::create ([aw, id, safe = juce::Component::SafePointer<MainComponent> (this)] (int result)
+            {
+                if (result == 1 && safe.getComponent() != nullptr)
+                    safe->addModulePreset (id, aw->getTextEditorContents ("name"));
+            }), true);
+        }
+    }
+
+    void addModulePreset (Graph::NodeID id, const juce::String& wantedName)
+    {
+        auto* m = communityAt (id);
+        const auto name = pbm::cleanText (wantedName, 40);
+        if (m == nullptr || name.isEmpty())
+            return;
+
+        auto d = m->definition();
+        PbPreset p;
+        p.name = name;
+        for (int i = 0; i < (int) d.controls.size(); ++i)
+            p.values[d.controls[(size_t) i].id] = m->getControlPosition (i);
+        const auto same = std::find_if (d.presets.begin(), d.presets.end(), [&] (const PbPreset& o) { return o.name == name; });
+        if (same != d.presets.end()) *same = p; else d.presets.push_back (p);
+
+        juce::String error;
+        juce::File file;
+        const auto target = libraryFileOf (*m);
+        if (target != juce::File() && ! PbLibrary::get().install (writeModuleText (d), error, target, &file))
+        {
+            warn (fr ("Préréglage impossible"), error);
+            return;
+        }
+        swapInCircuit (id, makeFromFile (file, d), true);
+    }
+
+    //==============================================================================
+    // Boutique
+    void showShop()
+    {
+        if (shopWindow == nullptr)
+        {
+            ShopHost h;
+            h.source = std::make_shared<WebShopSource>();
+            h.onInstalled = [this] (const juce::String&) { library.revealCreated (true); };
+            h.onPublish = [this] { choosePublished(); };
+            shopWindow = std::make_unique<ShopWindow> (std::move (h));
+        }
+        shopWindow->showWindow();
+    }
+
+    // Bouton « Publier un module… » de la boutique : lequel de mes modules ?
+    void choosePublished()
+    {
+        juce::PopupMenu m;
+        m.addSectionHeader (fr ("Mes modules"));
+        const auto& all = PbLibrary::get().entries();
+        for (int i = 0; i < (int) all.size(); ++i)
+            if (! all[(size_t) i].shared)
+                m.addItem (i + 1, all[(size_t) i].module.name, true, false, moduleMenuIcon (all[(size_t) i].module.icon, Family::fx, all[(size_t) i].module.colour));
+        if (m.getNumItems() <= 1)
+            m.addItem (-1, fr ("Crée d'abord un module : « Créer un module… », dans le panneau de gauche."), false);
+        m.showMenuAsync (juce::PopupMenu::Options(), [safe = juce::Component::SafePointer<MainComponent> (this)] (int r)
+        {
+            const auto& list = PbLibrary::get().entries();
+            if (safe.getComponent() != nullptr && r > 0 && r <= (int) list.size())
+                safe->publishModule (list[(size_t) r - 1].module);
+        });
+    }
+
+    // Copie le module et ouvre le formulaire GitHub. Rien n'est envoye par Patchbay : c'est la personne qui colle et valide.
+    void publishModule (const PbModule& m)
+    {
+        const auto problem = shop::publishProblem (m);
+        if (problem.isNotEmpty())
+        {
+            warn (fr ("Pas encore prêt pour la boutique"), problem + "\n\n" + shop::publishHelp (problem));
+            return;
+        }
+        juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::NoIcon, fr ("Publier « ") + m.name + fr (" » ?"),
+            fr ("Une page GitHub va s'ouvrir dans ton navigateur. Il faut un compte GitHub (gratuit).") + "\n\n"
+                + fr ("1. Connecte-toi si GitHub le demande.") + "\n" + fr ("2. Clique dans la case « Module », puis appuie sur Ctrl+V.") + "\n" + fr ("3. Coche la règle, puis valide en bas de la page.") + "\n\n"
+                + fr ("Un robot vérifie le module, puis le responsable de la boutique l'accepte ou non. Le module, ton pseudo, la description et ton nom de compte GitHub seront publics."),
+            fr ("Copier et ouvrir GitHub"), fr ("Annuler"), this, juce::ModalCallbackFunction::create ([safe = juce::Component::SafePointer<MainComponent> (this), m] (int ok)
+            {
+                if (ok != 1 || safe.getComponent() == nullptr)
+                    return;
+                juce::SystemClipboard::copyTextToClipboard (shop::publishText (m));
+                shop::publishPage (m).launchInDefaultBrowser();
+                safe->showNotice (fr ("Module copié : colle-le dans la page GitHub avec Ctrl+V."), 15000);
+            }));
+    }
+
+    void exportModule (const PbModule& m)
+    {
+        chooser = std::make_unique<juce::FileChooser> (fr ("Exporter le module"), circuitsDir().getChildFile (PbLibrary::fileNameFor (m.name) + ".pbmodule"), "*.pbmodule");
+        chooser->launchAsync (juce::FileBrowserComponent::saveMode | juce::FileBrowserComponent::canSelectFiles
+                                  | juce::FileBrowserComponent::warnAboutOverwriting,
+                              [safe = juce::Component::SafePointer<MainComponent> (this), text = writeModuleText (m)] (const juce::FileChooser& fc)
+                              {
+                                  const auto f = fc.getResult();
+                                  if (safe.getComponent() == nullptr || f == juce::File())
+                                      return;
+                                  if (f.withFileExtension ("pbmodule").replaceWithText (text, false, false, "\n"))
+                                      safe->showNotice (fr ("Module exporté : ") + f.withFileExtension ("pbmodule").getFileName(), 5000);
+                                  else
+                                      safe->warn (fr ("Export impossible"), fr ("Le fichier n'a pas pu être écrit."));
+                              });
+    }
+
+    void importModule()
+    {
+        chooser = std::make_unique<juce::FileChooser> (fr ("Importer un module"), circuitsDir(), "*.pbmodule");
+        chooser->launchAsync (juce::FileBrowserComponent::openMode | juce::FileBrowserComponent::canSelectFiles | juce::FileBrowserComponent::canSelectMultipleItems,
+                              [safe = juce::Component::SafePointer<MainComponent> (this)] (const juce::FileChooser& fc)
+                              {
+                                  if (safe.getComponent() != nullptr)
+                                      safe->importModuleFiles (fc.getResults());
+                              });
+    }
+
+    void importModuleFiles (const juce::Array<juce::File>& files)
+    {
+        juce::StringArray added, problems;
+        for (int i = 0; i < juce::jmin (50, files.size()); ++i)
+        {
+            auto r = readModuleFile (files[i]);
+            juce::String error = r.error;
+            if (r.ok && PbLibrary::get().install (writeModuleText (r.module), error, {}, nullptr, true))
+                added.add (r.module.name);
+            else
+                problems.add (files[i].getFileName() + " : " + error);
+        }
+        if (! added.isEmpty())
+        {
+            library.revealCreated (true);
+            showNotice (fr ("Module importé : ") + added.joinIntoString (", ") + fr (". Il est à gauche, dans le dossier « Boutique et partagés »."), 7000);
+        }
+        if (! problems.isEmpty())
+            warn (fr ("Import impossible"), problems.joinIntoString ("\n"));
+    }
+
+    void showLibraryModuleMenu (int index)
+    {
+        const auto& all = PbLibrary::get().entries();
+        if (index < 0 || index >= (int) all.size())
+            return;
+        juce::PopupMenu m;
+        m.addSectionHeader (all[(size_t) index].module.name);
+        m.addItem (1, fr ("Ajouter au circuit"));
+        m.addItem (4, fr ("Modifier ce module…"));
+        m.addItem (2, fr ("Exporter pour partager…"));
+        if (! all[(size_t) index].shared)                   // seulement les siens : jamais le module de quelqu'un d'autre
+            m.addItem (5, fr ("Publier dans la boutique…"));
+        m.addSeparator();
+        m.addItem (3, fr ("Retirer de la liste…"));
+        m.showMenuAsync (juce::PopupMenu::Options(), [safe = juce::Component::SafePointer<MainComponent> (this), entry = all[(size_t) index], index] (int r)
+        {
+            if (safe.getComponent() == nullptr)
+                return;
+            if (r == 1) safe->canvas.addModuleAtCentre (communityIndexBase + index);
+            if (r == 2) safe->exportModule (entry.module);
+            if (r == 5) safe->publishModule (entry.module);
+            if (r == 4) safe->editModule (entry.module, entry.file, entry.shared, {});
+            if (r == 3)
+                juce::AlertWindow::showOkCancelBox (juce::MessageBoxIconType::QuestionIcon, fr ("Retirer ce module ?"),
+                    entry.module.name + "\n\n" + fr ("Son fichier part dans la corbeille de Windows. Les circuits qui l'utilisent continuent de marcher."),
+                    fr ("Retirer"), fr ("Annuler"), safe.getComponent(), juce::ModalCallbackFunction::create ([file = entry.file] (int ok)
+                    {
+                        if (ok == 1)
+                        {
+                            file.moveToTrash();
+                            PbLibrary::get().reload();
+                        }
+                    }));
+        });
+    }
+
+public:
+    // Fichiers .pbmodule glisses depuis Windows sur la fenetre.
+    bool isInterestedInFileDrag (const juce::StringArray& files) override
+    {
+        for (auto& f : files)
+            if (f.endsWithIgnoreCase (".pbmodule"))
+                return true;
+        return false;
+    }
+
+    void filesDropped (const juce::StringArray& files, int, int) override
+    {
+        juce::Array<juce::File> list;
+        for (auto& f : files)
+            if (f.endsWithIgnoreCase (".pbmodule"))
+                list.add (juce::File (f));
+        importModuleFiles (list);
+    }
+
+private:
+    //==============================================================================
     // Fenetre Parametres
     void showSettings()
     {
@@ -759,6 +1514,7 @@ private:
             "Ajouter un module : panneau de gauche (double-clic ou glisser), bouton Ajouter, ou clic droit sur le fond.",
             "Relier : tire un câble d'une prise de sortie (à droite) vers une prise d'entrée (à gauche).",
             "Supprimer : clic droit sur un câble ou un module, ou sélectionne un module puis touche Suppr.",
+            "Choisir plusieurs boîtes : Ctrl + clic sur chacune. Elles se déplacent alors ensemble, et le clic droit permet d'en faire un module.",
             "Taille d'une boîte : tire le coin en bas à droite. Replier : flèche dans le titre.",
             "Touches : + et − (zoom), 0 (zoom 100 %), F (ajuster).",
             "Annuler : Ctrl+Z. Refaire : Ctrl+Y (ou Ctrl+Maj+Z). Menu Circuit > Circuits prêts à l'emploi pour partir d'un modèle." };
@@ -780,6 +1536,8 @@ private:
         settingsButton.setTooltip (fr ("Paramètres : apparence, câbles, animations"));
         settingsButton.setTitle (fr ("Paramètres"));
         bypassButton.setButtonText ("Bypass");
+        shopButton.setButtonText (fr ("Boutique"));
+        shopButton.setTooltip (fr ("Modules gratuits créés par les autres"));
         bypassButton.setTooltip (fr ("Bypass général : met tous les modules de traitement de côté, le son passe sans changement (les Entrées et les Sorties restent actives)"));
         fitButton.setButtonText (fr ("Ajuster"));
         themeLabel.setText (fr ("Thème"), juce::dontSendNotification);
@@ -815,6 +1573,8 @@ private:
         currentLanguage() = l;
         helpWindow.reset();
         pluginSettings.reset();
+        creatorWindow.reset();
+        shopWindow.reset();
         saveSettings();
 
         if (xml != nullptr)
@@ -832,6 +1592,8 @@ private:
 
     //==============================================================================
     // Thème et taille
+    void refreshShopTheme() { if (shopWindow != nullptr) shopWindow->refreshTheme(); }
+
     void setTheme (int index)
     {
         if (index < 0 || index >= (int) allThemes().size())
@@ -839,6 +1601,7 @@ private:
         currentThemeIndex() = index;
         applyTheme();
         settingsTouched();
+        refreshShopTheme();
     }
 
     void setBoxSize (int index)
@@ -1194,6 +1957,10 @@ private:
     std::unique_ptr<SettingsWindow> settingsWindow;
     GearButton settingsButton;
     std::unique_ptr<PluginSettingsWindow> pluginSettings;
+    std::unique_ptr<ModuleCreatorWindow> creatorWindow;
+    std::unique_ptr<ShopWindow> shopWindow;
+    MenuAutoClose menuAutoClose;             // referme les dossiers des menus quand la souris en sort
+    Graph::NodeID creatorNode;               // boite du circuit suivie par la fenetre de creation
     juce::AudioDeviceManager deviceManager;
     Graph graph;
     Engine engine;
@@ -1201,7 +1968,7 @@ private:
     LibraryPanel library;
     juce::MenuBarComponent menuBar;
 
-    juce::TextButton powerButton, addButton, bypassButton, zoomOutButton, zoomInButton, fitButton;
+    juce::TextButton powerButton, addButton, bypassButton, shopButton, zoomOutButton, zoomInButton, fitButton;
     juce::ComboBox rateBox, bufferBox;
     juce::Array<double> rateList;
     juce::Array<int> bufferList;

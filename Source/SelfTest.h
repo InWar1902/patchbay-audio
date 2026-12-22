@@ -10,6 +10,7 @@
 #include "HelpWindow.h"
 #include "GraphCanvas.h"
 #include "SettingsWindow.h"
+#include "ModuleCreator.h"
 
 // Auto-test sans carte son : "Patchbay Audio.exe --selftest" ecrit selftest.txt a cote de l'exe.
 // Il construit de vrais circuits (Entree -> modules -> Sortie), fait passer des sinusoides
@@ -1713,7 +1714,7 @@ inline bool runSelfTest (juce::String& report)
         again.setSearchText ("Phaser");
         const bool found = again.describeRows().contains ("Phaser");
         check ("Dossiers : fermes, ouverts, memorises, et la recherche trouve dans un dossier ferme",
-               closedFolders == numCategories && closedModules == 0 && openModules == numModules && same && found,
+               closedFolders == numCategories + 2 && closedModules == 0 && openModules == numModules && same && found,
                juce::String (closedFolders) + " dossiers, " + juce::String (openModules) + " modules une fois ouverts");
     }
 
@@ -1832,6 +1833,1100 @@ inline bool runSelfTest (juce::String& report)
         auto res2 = PluginHost::get().scanFiles (PluginHost::findPluginFiles ({ empty.getFullPathName() }), true, {}, [] (const juce::String&) {});
         check ("Scan : un dossier vide ne donne rien", res2.found.empty() && res2.failures.isEmpty(), "");
         empty.deleteRecursively();
+    }
+
+    // ---- Modules crees (.pbmodule)
+    {
+        auto setParam = [] (Graph::Node::Ptr n, const char* id, float v)
+        {
+            if (auto* p = findParam (*n->getProcessor(), id))
+                p->setValueNotifyingHost (p->convertTo0to1 (v));
+        };
+        // joue un son riche dans un circuit et garde tout ce qui en sort
+        auto play = [&] (Graph& g)
+        {
+            g.setPlayConfigDetails (2, 2, sr, prepared);
+            g.prepareToPlay (sr, prepared);
+            juce::AudioBuffer<float> in (2, blockSize), out (2, blockSize), scratch (2, prepared);
+            juce::MidiBuffer midi;
+            juce::Random rnd (7);
+            std::vector<float> all;
+            for (int block = 0; block < 200; ++block)
+            {
+                for (int i = 0; i < blockSize; ++i)
+                {
+                    const double t = (block * blockSize + i) / sr;
+                    in.setSample (0, i, 0.3f * (float) std::sin (t * 1382.0) + 0.1f * (rnd.nextFloat() - 0.5f));
+                    in.setSample (1, i, 0.2f * (float) std::sin (t * 4021.0));
+                }
+                Engine::renderBlock (g, scratch, midi, in.getArrayOfReadPointers(), 2, out.getArrayOfWritePointers(), 2, blockSize);
+                for (int c = 0; c < 2; ++c)
+                    all.insert (all.end(), out.getReadPointer (c), out.getReadPointer (c) + blockSize);
+            }
+            g.releaseResources();
+            return all;
+        };
+        auto biggestGap = [] (const std::vector<float>& a, const std::vector<float>& b)
+        {
+            float d = a.size() == b.size() ? 0.0f : 1000.0f, level = 0.0f;
+            for (size_t i = 0; i < juce::jmin (a.size(), b.size()); ++i)
+            {
+                d = juce::jmax (d, std::abs (a[i] - b[i]));
+                level = juce::jmax (level, std::abs (a[i]));
+            }
+            return level > 0.01f ? d : 1000.0f;          // deux silences ne prouvent rien
+        };
+        auto communityIn = [] (Graph& g) -> CommunityModule*
+        {
+            for (int i = 0; i < g.getNumNodes(); ++i)
+                if (auto* m = dynamic_cast<CommunityModule*> (g.getNode (i)->getProcessor()))
+                    return m;
+            return nullptr;
+        };
+
+        // Entree -> compresseur -> (limiteur, qui retarde le son  +  saturation) -> gain -> Sortie : deux branches paralleles
+        Graph g;
+        g.enableAllBuses();
+        auto in = g.addNode (std::make_unique<InputModule>());
+        auto comp = g.addNode (std::make_unique<CompressorModule>());
+        auto lim = g.addNode (std::make_unique<LimiterModule>());
+        auto sat = g.addNode (catalogue()[(size_t) findModuleIndex ("sat")].create());
+        auto gain = g.addNode (std::make_unique<GainModule>());
+        auto out = g.addNode (std::make_unique<OutputModule>());
+        link (g, in, comp); link (g, comp, lim); link (g, comp, sat); link (g, lim, gain); link (g, sat, gain); link (g, gain, out);
+        setParam (comp, "thr", -24.0f);
+        setParam (gain, "gain", -7.0f);
+        int px = 0;
+        for (auto n : { in, comp, lim, sat, gain, out })
+            n->properties.set ("x", px += 300);
+
+        const auto before = play (g);
+        std::vector<Graph::NodeID> everything;
+        for (int i = 0; i < g.getNumNodes(); ++i)
+            everything.push_back (g.getNode (i)->nodeID);
+        auto x = extractModule (g, everything);
+        check ("Module cree : quatre effets du circuit sont repris, avec leurs cables", x.ok && x.module.blocks.size() == 4 && x.module.cables.size() == 12,
+               x.error + juce::String ((int) x.module.blocks.size()) + " blocs, " + juce::String ((int) x.module.cables.size()) + " cables");
+        x.module.name = "Test";
+
+        // aller-retour texte
+        const auto text = writeModuleText (x.module);
+        const auto back = readModuleText (text);
+        const auto twice = back.ok ? readModuleText (writeModuleText (back.module)) : back;
+        check ("Module cree : enregistre puis relu sans rien perdre", back.ok && twice.ok && back.module.blocks.size() == 4 && back.module.cables.size() == 12
+                   && writeModuleText (back.module) == writeModuleText (twice.module), back.error);
+
+        // refus expliques
+        const auto gapChoice = extractModule (g, { comp->nodeID, gain->nodeID });
+        const auto nothing = extractModule (g, { in->nodeID, out->nodeID });
+        check ("Module cree : une boite oubliee au milieu, ou aucun effet : refus explique", ! gapChoice.ok && gapChoice.error.isNotEmpty() && ! nothing.ok && nothing.error.isNotEmpty(),
+               gapChoice.error);
+
+        // micro et musique separes (circuit de l'utilisateur) : deux chaines, chacune devient un module sans toucher a l'autre
+        {
+            Graph two;
+            two.enableAllBuses();
+            std::vector<Graph::NodeID> all;
+            auto chain = [&] (int y, std::initializer_list<const char*> kinds)
+            {
+                Graph::Node::Ptr prev;
+                int cx = 0;
+                for (auto* k : kinds)
+                {
+                    auto n = two.addNode (catalogue()[(size_t) findModuleIndex (k)].create());
+                    n->properties.set ("x", cx += 300);
+                    n->properties.set ("y", y);
+                    all.push_back (n->nodeID);
+                    if (prev != nullptr)
+                        link (two, prev, n);
+                    prev = n;
+                }
+            };
+            chain (624, { "input", "eq8", "mbcomp", "bassctl", "limiter", "comp", "output" });
+            chain (0, { "input", "denoise", "gate", "eq8", "deess", "comp", "limiter", "output" });
+            const auto soundBefore = play (two);
+            const auto chains = effectChains (two, all);
+            const bool found = ! extractModule (two, all).ok && chains.size() == 2 && chains[0].size() == 6 && chains[1].size() == 5
+                               && juce::String (dynamic_cast<ModuleBase*> (two.getNodeForId (chains[0][0])->getProcessor())->kindId()) == "denoise";
+            bool each = found;
+            for (size_t i = 0; each && i < 2; ++i)
+            {
+                auto one = extractModule (two, chains[i]);
+                one.module.name = "Chaine";
+                each = one.ok && readModuleText (writeModuleText (one.module)).ok && replaceWithModule (two, one.nodes, std::make_unique<CommunityModule> (one.module)) != nullptr;
+            }
+            const float d = each ? biggestGap (soundBefore, play (two)) : 1000.0f;
+            check ("Module cree : micro et musique separes donnent deux chaines, et deux modules au meme son", each && two.getNumNodes() == 6 && two.getConnections().size() == 8 && d < 1.0e-4f,
+                   juce::String ((int) chains.size()) + " chaines, ecart " + juce::String (d, 7));
+        }
+
+        // boutons : un reglage limite a une plage, et un bouton commun sur deux reglages
+        CreatorModel model (back.module);
+        model.suggestControls();
+        const int suggested = model.numControls();
+        for (auto& r : model.rows)
+        {
+            r.mode = CreatorModel::hidden;
+            const auto kind = model.module.blocks[(size_t) r.block].kind;
+            if (kind == "gain" && r.param->paramID == "gain")   { r.mode = CreatorModel::own; r.name = "Volume"; r.low = r.param->convertTo0to1 (-20.0f); r.high = r.param->convertTo0to1 (0.0f); }
+            if (kind == "comp" && r.param->paramID == "thr")    { r.mode = CreatorModel::firstGroup; r.groupEnd = r.param->convertTo0to1 (-40.0f); }
+            if (kind == "limiter" && r.param->paramID == "ceil") { r.mode = CreatorModel::firstGroup; r.groupEnd = r.param->convertTo0to1 (-12.0f); }
+        }
+        model.groupNames[0] = "Punch";
+        auto withControls = model.build();
+        const auto reread = readModuleText (writeModuleText (withControls));
+        check ("Module cree : boutons proposes, puis un bouton simple et un bouton commun", suggested > 0 && suggested <= 8 && reread.ok && reread.module.controls.size() == 2,
+               juce::String (suggested) + " proposes ; " + reread.error);
+
+        PbPreset loud;
+        loud.name = "Fort";
+        if (reread.ok)
+            for (auto& c : reread.module.controls)
+                loud.values[c.id] = 1.0f;
+        withControls.presets.push_back (loud);
+
+        // remplacement dans le circuit : meme son, a l'echantillon pres
+        CircuitHistory hist (g);
+        hist.reset();
+        replaceWithModule (g, x.nodes, std::make_unique<CommunityModule> (withControls));
+        hist.capture();
+        const auto after = play (g);
+        const float gap = biggestGap (before, after);
+        check ("Module cree : le son est le meme que celui des boites separees", g.getNumNodes() == 3 && g.getConnections().size() == 4 && gap < 1.0e-4f,
+               "ecart maximal " + juce::String (gap, 7));
+
+        // enregistrement du circuit : le module voyage avec lui
+        auto* cm = communityIn (g);
+        auto* volume = cm != nullptr ? cm->controlParam (0) : nullptr;
+        for (int i = 0; cm != nullptr && i < 2; ++i)
+            if (cm->controlParam (i)->getName (30) == "Volume")
+                volume = cm->controlParam (i);
+        const bool rangeOk = volume != nullptr && std::abs (volume->convertFrom0to1 (0.0f) + 20.0f) < 0.11f && std::abs (volume->convertFrom0to1 (1.0f)) < 0.11f
+                             && std::abs (volume->convertFrom0to1 (volume->getValue()) + 7.0f) < 0.11f && volume->getLabel() == "dB";
+        check ("Module cree : le bouton garde l'unite et la plage choisies", rangeOk, volume != nullptr ? volume->getCurrentValueAsText() : juce::String());
+        if (volume != nullptr)
+            volume->setValueNotifyingHost (volume->convertTo0to1 (-15.0f));
+        const auto quieter = play (g);
+        ViewState vs;
+        auto saved = saveCircuit (g, vs);
+        Graph g2;
+        g2.enableAllBuses();
+        const bool loaded = saved != nullptr && loadCircuit (g2, *juce::XmlDocument::parse (saved->toString()), vs);
+        auto* again = communityIn (g2);
+        check ("Module cree : circuit enregistre et rouvert, meme module, memes reglages, meme son",
+               loaded && again != nullptr && again->isValid() && cm != nullptr && again->definitionText() == cm->definitionText() && biggestGap (quieter, play (g2)) < 1.0e-4f
+                   && biggestGap (before, quieter) > 0.02f,
+               again == nullptr || cm == nullptr ? juce::String ("absent") : juce::String (again->definitionText() == cm->definitionText() ? "" : "texte different ") + again->error()
+                   + " ecart " + juce::String (biggestGap (quieter, play (g2)), 5) + ", effet du bouton " + juce::String (biggestGap (before, quieter), 5));
+
+        // annuler / refaire
+        hist.capture();
+        hist.undo();
+        auto* sameModule = communityIn (g);
+        const bool settingUndone = sameModule == cm && cm != nullptr && std::abs (volume->convertFrom0to1 (volume->getValue()) + 7.0f) < 0.11f;
+        hist.undo();
+        const bool boxesBack = g.getNumNodes() == 6 && communityIn (g) == nullptr && g.getConnections().size() == 12;
+        hist.redo();
+        auto* redone = communityIn (g);
+        check ("Module cree : annuler remet le reglage, puis les boites ; refaire remet le module", settingUndone && boxesBack && redone != nullptr && redone->isValid(),
+               juce::String (settingUndone ? "reglage " : "") + (boxesBack ? "boites " : juce::String ((int) g.getConnections().size()) + " cables ") + (redone != nullptr ? "module" : ""));
+
+        // prereglage, puis ouverture en boites separees avec les reglages du moment
+        if (redone != nullptr)
+        {
+            redone->applyPreset (0);
+            const auto asModule = play (g);
+            const bool open = explodeModule (g, [&] { for (int i = 0; i < g.getNumNodes(); ++i) if (g.getNode (i)->getProcessor() == redone) return g.getNode (i)->nodeID; return Graph::NodeID(); }());
+            const float d = biggestGap (asModule, play (g));
+            check ("Module cree : ouvert en boites separees, le son ne change pas", open && g.getNumNodes() == 6 && g.getConnections().size() == 12 && d < 1.0e-4f, "ecart maximal " + juce::String (d, 7));
+        }
+
+        // panneau
+        CommunityModule shown (withControls);
+        auto panel = shown.createPanel();
+        panel->setMetrics (22, 12.0f);
+        check ("Module cree : le panneau montre ses boutons", panel->heightForWidth (240) > 40 && shown.preferredBodyWidth (230) >= 230, juce::String (panel->heightForWidth (240)) + " px");
+
+        // un module tres fort est limite a +6 dB
+        {
+            PbModule boost;
+            boost.name = "Boost";
+            for (int i = 0; i < 6; ++i)
+            {
+                PbBlock b;
+                b.kind = "gain";
+                b.params["gain"] = 24.0f;
+                boost.blocks.push_back (b);
+                for (int c = 0; c < 2; ++c)
+                    boost.cables.push_back ({ i - 1, c, i, c });
+            }
+            for (int c = 0; c < 2; ++c)
+                boost.cables.push_back ({ 5, c, pbm::ioEnd, c });
+            const auto r = readModuleText (writeModuleText (boost));
+            CommunityModule m (boost);
+            m.prepareToPlay (sr, 256);
+            juce::AudioBuffer<float> b (2, 256);
+            juce::MidiBuffer midi;
+            float top = 0.0f;
+            for (int k = 0; k < 40; ++k)
+            {
+                for (int i = 0; i < 256; ++i)
+                    for (int c = 0; c < 2; ++c)
+                        b.setSample (c, i, 0.5f * std::sin (0.1f * (float) i));
+                m.processBlock (b, midi);
+                top = juce::jmax (top, b.getMagnitude (0, 256));
+            }
+            b.setSample (0, 10, std::numeric_limits<float>::quiet_NaN());
+            m.processBlock (b, midi);
+            const bool clean = std::isfinite (b.getSample (0, 10)) && std::isfinite (b.getSample (0, 200));
+            check ("Module cree : jamais plus de +6 dB, et un son invalide n'en sort jamais", r.ok && top > 1.9f && top <= 2.0f && clean, juce::String (top, 3) + " " + r.error);
+            const bool stopped = m.haltReason() == CommunityModule::Halt::badSound;
+            m.restart();
+            b.clear();
+            m.processBlock (b, midi);
+            check ("Module cree : arrete par sa protection, il se relance", stopped && m.haltReason() == CommunityModule::Halt::none && b.getMagnitude (0, 256) < 0.001f, "");
+        }
+
+        // ---- fichiers pieges : tous refuses, sans plantage, avec une explication
+        {
+            const juce::String good = writeModuleText (withControls);
+            auto wrap = [] (const juce::String& blocks, const juce::String& cables, const juce::String& rest = {})
+            {
+                return "{\"format\":\"patchbay-module\",\"version\":1,\"name\":\"X\",\"sound\":{\"blocks\":[" + blocks + "],\"cables\":[" + cables + "]}" + rest + "}";
+            };
+            const juce::String one = "{\"kind\":\"gain\"}", path = "[-1,0,0,0],[0,0,-1,0]";
+            juce::StringArray many, lots, controls;
+            for (int i = 0; i < 400; ++i)
+                many.add (one);
+            for (int i = 0; i < 12; ++i)
+                lots.add ("{\"kind\":\"denoise\"}");
+            for (int i = 0; i < 60; ++i)
+                controls.add ("{\"id\":\"c" + juce::String (i) + "\",\"name\":\"a\",\"value\":0,\"targets\":[{\"block\":0,\"param\":\"gain\",\"from\":0,\"to\":1}]}");
+            auto control = [] (const juce::String& id, const juce::String& value, const juce::String& target)
+            {
+                return ",\"controls\":[{\"id\":\"" + id + "\",\"name\":\"a\",\"value\":" + value + ",\"targets\":[" + target + "]}]";
+            };
+            const juce::String target = "{\"block\":0,\"param\":\"gain\",\"from\":-10,\"to\":0}";
+
+            const std::vector<std::pair<const char*, juce::String>> traps {
+                { "vide", {} }, { "pas du JSON", "MZ\x01 programme" }, { "autre format", "{\"format\":\"patchbay-preset\",\"version\":1}" },
+                { "liste au lieu d'un objet", "[1,2,3]" }, { "coupe au milieu", good.substring (0, good.length() / 2) },
+                { "imbrication folle", juce::String::repeatedString ("[", 100000) }, { "imbrication fermee", juce::String::repeatedString ("{\"a\":", 5000) + "1" + juce::String::repeatedString ("}", 5000) },
+                { "trop gros", wrap (one, path, ",\"description\":\"" + juce::String::repeatedString ("a", 300000) + "\"") },
+                { "version future", good.replace ("\"version\": 1,", "\"version\": 99,") },
+                { "sans nom", wrap (one, path).replace ("\"X\"", "\"  \"") },
+                { "aucun bloc", wrap ({}, path) }, { "400 blocs", wrap (many.joinIntoString (","), path) }, { "trop lourd", wrap (lots.joinIntoString (","), path) },
+                { "bloc inconnu", wrap ("{\"kind\":\"cmd.exe\"}", path) }, { "bloc reseau", wrap ("{\"kind\":\"vbanout\"}", path) }, { "bloc entree", wrap ("{\"kind\":\"input\"}", path) },
+                { "bloc plugin", wrap ("{\"kind\":\"plugin\"}", path) }, { "module dans un module", wrap ("{\"kind\":\"pbmodule\"}", path) },
+                { "valeur infinie", wrap ("{\"kind\":\"gain\",\"params\":{\"gain\":1e999}}", path) }, { "valeur texte", wrap ("{\"kind\":\"gain\",\"params\":{\"gain\":\"nan\"}}", path) },
+                { "cable vers rien", wrap (one, "[-1,0,7,0],[0,0,-1,0]") }, { "canal impossible", wrap (one, "[-1,5,0,0],[0,0,-1,0]") }, { "cable incomplet", wrap (one, "[-1,0,0]") },
+                { "boucle", wrap (one + "," + one, "[-1,0,0,0],[0,0,1,0],[1,0,0,0],[1,0,-1,0]") }, { "boucle sur soi", wrap (one, "[-1,0,0,0],[0,0,0,0],[0,0,-1,0]") },
+                { "aucune sortie", wrap (one, "[-1,0,0,0]") },
+                { "60 boutons", wrap (one, path, ",\"controls\":[" + controls.joinIntoString (",") + "]") },
+                { "bouton vers rien", wrap (one, path, control ("c1", "0", "{\"block\":3,\"param\":\"gain\",\"from\":0,\"to\":1}")) },
+                { "reglage inconnu", wrap (one, path, control ("c1", "0", "{\"block\":0,\"param\":\"zzz\",\"from\":0,\"to\":1}")) },
+                { "identifiant piege", wrap (one, path, control ("../../a", "0", target)) }, { "position hors limites", wrap (one, path, control ("c1", "7", target)) },
+                { "reglage pris deux fois", wrap (one, path, control ("c1", "0", target + "," + target)) } };
+
+            juce::StringArray accepted;
+            for (auto& [name, trap] : traps)
+            {
+                const auto r = readModuleText (trap);
+                if (r.ok || r.error.isEmpty())
+                    accepted.add (name);
+            }
+            const auto fine = readModuleText (wrap (one, path, control ("c1", "0.5", target)));
+            check ("Fichiers pieges : tous refuses avec une explication, et le meme fichier sans piege est accepte", accepted.isEmpty() && fine.ok,
+                   accepted.isEmpty() ? juce::String ((int) traps.size()) + " pieges " + fine.error : "acceptes a tort : " + accepted.joinIntoString (", "));
+
+            // valeurs demesurees ramenees dans les limites, textes nettoyes
+            auto odd = readModuleText (wrap ("{\"kind\":\"gain\",\"params\":{\"gain\":500000,\"inconnu\":3}}", path)
+                                           .replace ("\"X\"", "\"A\\u202eB\\nC" + juce::String::repeatedString ("z", 500) + "\""));
+            auto* gp = odd.ok ? &odd.module.blocks[0].params : nullptr;
+            check ("Fichiers pieges : reglage demesure ramene dans les limites, nom nettoye et raccourci",
+                   gp != nullptr && gp->size() == 1 && gp->begin()->second <= 60.0f && odd.module.name.length() <= 40 && odd.module.name.startsWith ("AB") && ! odd.module.name.containsChar ('\n'),
+                   odd.error + odd.module.name);
+
+            // fichiers abimes au hasard : jamais de plantage, et ce qui est accepte peut etre joue
+            juce::Random rnd (1234);
+            int kept = 0;
+            for (int k = 0; k < 400; ++k)
+            {
+                juce::MemoryBlock data (good.toRawUTF8(), good.getNumBytesAsUTF8());
+                for (int j = 0; j < 1 + k % 5; ++j)
+                    data[rnd.nextInt ((int) data.getSize())] = (char) (k % 2 == 0 ? rnd.nextInt (256) : "0123456789-,.[]{}\"e"[rnd.nextInt (19)]);
+                const auto* bytes = static_cast<const char*> (data.getData());
+                if (! pbm::looksSafe (bytes, data.getSize()))
+                    continue;
+                const auto r = readModuleText (juce::String::fromUTF8 (bytes, (int) data.getSize()));
+                if (! r.ok)
+                    continue;
+                ++kept;
+                CommunityModule m (r.module);
+                m.prepareToPlay (sr, 64);
+                juce::AudioBuffer<float> b (2, 64);
+                b.clear();
+                juce::MidiBuffer midi;
+                m.processBlock (b, midi);
+            }
+            check ("Fichiers pieges : 400 fichiers abimes au hasard, aucun plantage", true, juce::String (kept) + " encore valables, joues sans probleme");
+
+            // circuit contenant un module illisible : le son passe, les cables sont gardes
+            Graph h;
+            h.enableAllBuses();
+            auto a = h.addNode (std::make_unique<InputModule>());
+            auto b = h.addNode (CommunityModule::fromText (traps[13].second));
+            auto c = h.addNode (std::make_unique<OutputModule>());
+            link (h, a, b); link (h, b, c);
+            const auto p = render (h, 1000.0, 0.25f, 0.0f);
+            auto xml = saveCircuit (h, vs);
+            Graph h2;
+            h2.enableAllBuses();
+            loadCircuit (h2, *xml, vs);
+            check ("Module illisible dans un circuit : le son passe, les cables restent", std::abs (p[0] - 0.25f) < 0.01f && h2.getConnections().size() == 4 && communityIn (h2) != nullptr
+                       && ! communityIn (h2)->isValid(), juce::String (p[0], 3));
+        }
+
+        // ---- bibliotheque, dans un dossier temporaire
+        {
+            auto& lib = PbLibrary::get();
+            const auto realFolder = lib.folder;
+            lib.folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("pb-selftest-modules");
+            lib.folder.deleteRecursively();
+            juce::String error;
+            juce::File first, second;
+            auto evil = withControls;
+            evil.name = "..\\..\\CON: <x>";
+            const bool a = lib.install (writeModuleText (withControls), error, {}, &first);
+            auto other = withControls;
+            other.description = "autre";
+            const bool b = lib.install (writeModuleText (other), error, {}, &second);
+            juce::File strange;
+            const bool c = lib.install (writeModuleText (evil), error, {}, &strange);
+            const bool refused = ! lib.install ("{}", error) && error.isNotEmpty();
+            lib.folder.getChildFile ("casse.pbmodule").replaceWithText ("{{{{");
+            {
+                juce::FileOutputStream big (lib.folder.getChildFile ("enorme.pbmodule"));
+                const juce::String line = juce::String::repeatedString (" ", 1000);
+                for (int i = 0; i < 2000; ++i)
+                    big << line;
+            }
+            lib.reload();
+            check ("Bibliotheque : ajout, noms identiques gardes a part, nom piege range dans le bon dossier", a && b && c && first != second && strange.getParentDirectory() == lib.folder && refused
+                       && lib.entries().size() == 3, strange.getFileName());
+            check ("Bibliotheque : un fichier casse et un fichier enorme sont ignores", lib.getNumUnreadable() == 2, juce::String (lib.getNumUnreadable()));
+
+            const auto keep = currentLanguage();
+            currentLanguage() = Language::french;
+            LibraryPanel panelLeft;
+            panelLeft.setSize (216, 700);
+            const auto rows = panelLeft.describeRows();
+            currentLanguage() = keep;
+            Graph h;
+            h.enableAllBuses();
+            GraphCanvas canvas (h);
+            canvas.setSize (900, 600);
+            canvas.addModule (communityIndexBase, { 0.0f, 0.0f });
+            canvas.addModule (communityIndexBase + 50, { 0.0f, 0.0f });
+            check ("Bibliotheque : les modules crees sont dans le panneau de gauche et s'ajoutent au circuit", rows.contains ("Test") && h.getNumNodes() == 1 && communityIn (h) != nullptr
+                       && communityIn (h)->definitionText() == lib.entries()[0].text, rows.joinIntoString (", "));
+
+            canvas.addModule (findModuleIndex ("gain"), { 300.0f, 0.0f });
+            canvas.addModule (findModuleIndex ("comp"), { 600.0f, 0.0f });
+            const int u0 = (int) h.getNode (0)->nodeID.uid, u1 = (int) h.getNode (1)->nodeID.uid;
+            canvas.selectNode (u0);
+            canvas.toggleSelected (u1);
+            const int two = canvas.getNumSelected();
+            canvas.toggleSelected (u1);
+            const int oneLeft = canvas.getNumSelected();
+            canvas.toggleSelected (u1);
+            canvas.deleteSelected();
+            check ("Selection : Ctrl + clic ajoute et retire une boite, supprimer agit sur toutes", two == 2 && oneLeft == 1 && h.getNumNodes() == 1 && canvas.getNumSelected() == 0,
+                   juce::String (h.getNumNodes()) + " boite restante");
+
+            lib.folder.deleteRecursively();
+            lib.folder = realFolder;
+            lib.reload();
+        }
+
+        // ---- fenetre de creation
+        {
+            CreatorRequest r;
+            r.module = x.module;
+            r.module.name = {};
+            r.canReplace = true;
+            ModuleCreatorContent content (r);
+            content.setSize (980, 680);
+            int saves = 0;
+            bool closed = false;
+            PbModule result;
+            content.onSave = [&] (const PbModule& m, bool replace, juce::String&) { saves += replace ? 1 : 100; result = m; return true; };
+            content.onClose = [&] { closed = true; };
+            content.save();
+            const bool asked = saves == 0 && ! closed && content.getMessage().isNotEmpty();
+            content.getModel().module.name = "Nom";
+            content.save();
+            for (int p = 0; p < ModuleCreatorContent::numPages; ++p)
+                content.showPage (p);
+            check ("Fenetre de creation : demande un nom, puis enregistre un module valable", asked && saves == 1 && closed && readModuleText (writeModuleText (result)).ok && ! result.controls.empty(),
+                   juce::String ((int) result.controls.size()) + " boutons");
+        }
+    }
+
+    // ---- Langage de code et briques (Script.h, Bricks.h)
+    {
+        // joue un code pendant "seconds" et renvoie [gauche, droite] ; entree : gauche 0.5, droite -0.25
+        auto run = [&] (const juce::String& code, int samples)
+        {
+            ScriptModule m ("t", "code", code, false);
+            juce::AudioBuffer<float> b (2, samples);
+            for (int i = 0; i < samples; ++i)
+            {
+                b.setSample (0, i, 0.5f);
+                b.setSample (1, i, -0.25f);
+            }
+            juce::MidiBuffer midi;
+            m.prepareToPlay (sr, samples);
+            if (m.program().ok)
+                m.processBlock (b, midi);
+            else
+                b.clear();
+            return std::pair<float, float> { b.getSample (0, samples - 1), b.getSample (1, samples - 1) };
+        };
+        struct Sum { const char* code; float l, r; };
+        const std::vector<Sum> sums {
+            { "left = 1 + 2 * 3 - 4 / 2\nright = (1 + 2) * 3", 5.0f, 9.0f },
+            { "left = 2 ^ 3 ^ 2 / 512\nright = -2 ^ 2", 1.0f, -4.0f },
+            { "left = 7 % 4 + (3 > 2) + (3 <= 2) + (1 && 0) + (1 || 0) + !0\nright = 1 != 1", 6.0f, 0.0f },
+            { "channel { x = x * 2 }", 1.0f, -0.5f },
+            { "channel { n = n + 1 ; x = n + side * 100 }", 10.0f, 110.0f },                                   // memoire separee pour chaque cote
+            { "var v = 3\nleft = v\nv = v + 1\nright = v > 0 ? 7 : 8", 12.0f, 7.0f },
+            { "a = 0\nrepeat (5) as i { a += i }\nleft = a\nif (a == 10) { right = 1 } else if (a > 10) { right = 2 } else { right = 3 }", 10.0f, 1.0f },
+            { "function twice (v) { return v * 2 }\nfunction count () { c = c + 1\n return c }\nleft = twice (twice (3))\nright = count () + count ()", 12.0f, 20.0f },   // un compteur par appel
+            { "buffer t = 4\nt[1] = 5\nt[-1] = 6\nleft = t[5]\nright = t[3]", 5.0f, 6.0f },
+            { "start { k = 4 }\nleft = k\nright = sr / 48000", 4.0f, (float) (sr / 48000.0) },
+            { "left = clamp (9, 0, 1) + min (2, 3) + max (2, 3) + floor (1.7) + round (1.7) + abs (-1)\nright = mix (10, 20, 0.5) + sign (-3) + frac (2.25)", 10.0f, 14.25f },
+            { "left = gain (20)\nright = todb (0.1)", 10.0f, -20.0f },
+            { "left = 1 / 0\nright = sqrt (-1) + log (0) * 0", 0.0f, 0.0f },
+            { "param p = 5, 0, 10\ntoggle t = 1\nchoice c = 1, \"C\", \"a\", \"b\", \"c\"\nleft = p\nright = t * 10 + c", 5.0f, 11.0f },
+            { "left = delay (left, 0.1)\nright = 1 +\n 2 // suite sur la ligne d'apres", 0.5f, 3.0f }
+        };
+        juce::StringArray wrong;
+        for (auto& s : sums)
+        {
+            const auto [l, r] = run (s.code, 10);
+            if (std::abs (l - s.l) > 1.0e-4f || std::abs (r - s.r) > 1.0e-4f)
+                wrong.add (juce::String (s.code).upToFirstOccurrenceOf ("\n", false, false) + " = " + juce::String (l, 4) + " / " + juce::String (r, 4) + " " + script::Compiler::compile (s.code).error);
+        }
+        check ("Code : calculs, conditions, boucles, fonctions, memoire", wrong.isEmpty(), wrong.isEmpty() ? juce::String ((int) sums.size()) + " programmes" : wrong.joinIntoString (" ; "));
+
+        // erreurs expliquees, a la bonne ligne
+        const std::vector<std::pair<const char*, int>> mistakes {
+            { "left = 1\nright = zorg", 2 }, { "left = (1 + 2", 1 }, { "a = 1\nb = 2\nleft = lopass (a)", 3 }, { "left = tanh (1, 2)", 1 }, { "pi = 3", 1 }, { "x = 1", 1 },
+            { "param a = 1, 5, 2", 1 }, { "param a = 1, 0, 5\na = 2", 2 }, { "param left = 1, 0, 2", 1 }, { "\n\nif (1) { left = 1", 3 }, { "left = \"abc", 1 }, { "left = 1 @ 2", 1 },
+            { "repeat (100) { left = 1 }", 1 }, { "repeat (left) { left = 1 }", 1 }, { "return 3", 1 }, { "param f = 0, 0, 10, \"Hz\", \"F\", log", 1 }, { "choice c = 0, \"C\", \"seul\"", 1 },
+            { "left = left right", 1 }, { "import os", 1 }, { "left = fopen (\"x\")", 1 } };
+        juce::StringArray badErrors;
+        for (auto& [code, line] : mistakes)
+        {
+            const auto p = script::Compiler::compile (code);
+            if (p.ok || p.error.isEmpty() || p.errorLine != line)
+                badErrors.add (juce::String (code).replaceCharacter ('\n', '|') + " -> " + juce::String (p.errorLine) + " " + p.error);
+        }
+        check ("Code : chaque faute est expliquee, a la bonne ligne", badErrors.isEmpty(), badErrors.isEmpty() ? juce::String ((int) mistakes.size()) + " fautes" : badErrors.joinIntoString (" ; "));
+
+        // codes malveillants : refuses vite, sans bloquer
+        {
+            juce::String nested = "left = 1", calls = "function f0 (a) { return a }\n", deep = "left = " + juce::String::repeatedString ("(", 5000) + "1", hugeText;
+            for (int i = 0; i < 12; ++i)
+                nested = "repeat (64) { " + nested + " }";
+            juce::String empty = "{ }";
+            for (int i = 0; i < 20; ++i)
+                empty = (i == 0 ? "repeat (64) " : "repeat (64) { ") + empty + (i == 0 ? "" : " }");
+            for (int i = 1; i < 12; ++i)
+                calls << "function f" << i << " (a) { return f" << (i - 1) << " (a) + f" << (i - 1) << " (a) + f" << (i - 1) << " (a) }\n";
+            calls << "left = f11 (1)";
+            juce::StringArray adds;
+            for (int i = 0; i < 9000; ++i)
+                adds.add ("a=" + juce::String (i));
+            const std::vector<std::pair<const char*, juce::String>> evil {
+                { "boucles imbriquees", nested }, { "boucles vides", empty }, { "fonctions en cascade", calls }, { "parentheses", deep }, { "recursion", "function f (a) { return f (a) }\nleft = f (1)" },
+                { "signes moins", "left = " + juce::String::repeatedString ("-", 20000) + "1" }, { "memoire", "buffer b = 999999999\nleft = b[0]" },
+                { "cent retards", "repeat (64) { left = delay (left, time * 1000) }" }, { "code enorme", juce::String::repeatedString ("left = left + 1\n", 3000) }, { "9000 lignes", adds.joinIntoString ("\n") } };
+            juce::StringArray let;
+            const auto t0 = juce::Time::getMillisecondCounterHiRes();
+            double slowest = 0.0;
+            for (auto& [name, code] : evil)
+            {
+                const auto t1 = juce::Time::getMillisecondCounterHiRes();
+                if (script::Compiler::compile (code).ok)
+                    let.add (name);
+                slowest = juce::jmax (slowest, juce::Time::getMillisecondCounterHiRes() - t1);
+            }
+            check ("Code malveillant : boucles, recursion, memoire : refuse, et vite", let.isEmpty() && juce::Time::getMillisecondCounterHiRes() - t0 < 2000.0,
+                   let.joinIntoString (", ") + " le plus long : " + juce::String (slowest, 1) + " ms");
+        }
+
+        // un calcul qui s'emballe ne sort jamais
+        {
+            ScriptModule m ("t", "code", "a = a * 1.5 + left\nleft = a\nright = a * a", false);
+            m.prepareToPlay (sr, 512);
+            juce::AudioBuffer<float> b (2, 512);
+            juce::MidiBuffer midi;
+            bool fine = m.program().ok;
+            for (int k = 0; k < 50; ++k)
+            {
+                for (int i = 0; i < 512; ++i) { b.setSample (0, i, 0.5f); b.setSample (1, i, 0.5f); }
+                m.processBlock (b, midi);
+                for (int i = 0; i < 512; ++i)
+                    fine = fine && std::isfinite (b.getSample (0, i)) && std::isfinite (b.getSample (1, i));
+            }
+            check ("Code : un calcul qui s'emballe repart de zero, jamais de son invalide", fine, "");
+        }
+
+        // ---- chaque brique
+        const auto keep = currentLanguage();
+        juce::StringArray broken, silent, heavy, texts;
+        std::set<juce::String> ids;
+        double worst = 0.0;
+        juce::String worstName;
+        int maxCostSeen = 0;
+        for (auto& b : scriptBricks())
+        {
+            const juce::String id (b.id), code = juce::String::fromUTF8 (b.code);
+            const auto p = script::Compiler::compile (code);
+            if (! ids.insert (id).second || ! p.ok || p.params.empty())
+            {
+                broken.add (id + " ligne " + juce::String (p.errorLine) + " " + p.error);
+                continue;
+            }
+            maxCostSeen = juce::jmax (maxCostSeen, programCost (p));
+            if (programCost (p) > 8)
+                heavy.add (id + " " + juce::String (programCost (p)));
+            if (findLibraryIcon (b.icon) == nullptr)
+                texts.add (id + " sans icone");
+            currentLanguage() = Language::english;
+            for (auto* s : { b.name, b.help })
+                if (englishTable().count (s) == 0)
+                    texts.add (id + " sans texte anglais");
+            for (auto lang : { Language::english, Language::french })
+            {
+                currentLanguage() = lang;
+                const auto readable = script::Compiler::compile (readableCode (b));
+                if (! readable.ok || readable.params.size() != p.params.size() || readable.weight != p.weight)
+                    broken.add (id + " (code lisible) " + readable.error);
+            }
+
+            // reglages de depart, tous au minimum, tous au maximum, puis au hasard : le son reste valable et raisonnable
+            juce::Random rnd (5);
+            for (int setting = 0; setting < 6; ++setting)
+            {
+                auto m = makeBlock (id);
+                for (auto* prm : m->getParameters())
+                    if (setting > 0)
+                        prm->setValue (setting == 1 ? 0.0f : (setting == 2 ? 1.0f : rnd.nextFloat()));
+                m->prepareToPlay (sr, 480);
+                juce::AudioBuffer<float> a (2, 480);
+                juce::MidiBuffer midi;
+                float top = 0.0f;
+                bool valid = true;
+                const auto t1 = juce::Time::getMillisecondCounterHiRes();
+                for (int k = 0; k < 100; ++k)
+                {
+                    for (int i = 0; i < 480; ++i)
+                    {
+                        const double t = (k * 480 + i) / sr;
+                        const float env = 0.55f + 0.45f * (float) std::sin (t * 12.0);
+                        a.setSample (0, i, env * (0.35f * (float) std::sin (t * 1382.0) + 0.15f * (float) std::sin (t * 9000.0)) + 0.02f * (rnd.nextFloat() - 0.5f));
+                        a.setSample (1, i, env * 0.4f * (float) std::sin (t * 700.0));
+                    }
+                    m->processBlock (a, midi);
+                    for (int c = 0; c < 2; ++c)
+                        for (int i = 0; i < 480; ++i)
+                            valid = valid && std::isfinite (a.getSample (c, i));
+                    top = juce::jmax (top, a.getMagnitude (0, 480));
+                }
+                const double spent = (juce::Time::getMillisecondCounterHiRes() - t1) / (100.0 * 480.0 / sr * 1000.0) * 100.0;
+                if (setting == 0 && spent > worst) { worst = spent; worstName = id; }
+                if (! valid || top > 40.0f)
+                    broken.add (id + " instable (" + juce::String (setting) + ") " + juce::String (top, 1));
+                if (setting == 0 && (top < 0.02f || top > 2.5f))
+                    silent.add (id + " " + juce::String (top, 3));
+            }
+        }
+        currentLanguage() = keep;
+        check ("Briques : les " + juce::String ((int) scriptBricks().size()) + " fonctionnent, a tous les reglages", broken.isEmpty(), broken.joinIntoString (" ; "));
+        check ("Briques : un volume normal aux reglages de depart", silent.isEmpty(), silent.joinIntoString (" ; "));
+        check ("Briques : legeres pour l'ordinateur", heavy.isEmpty() && worst < 25.0, heavy.joinIntoString (", ") + " la plus lourde : " + worstName + " " + juce::String (worst, 2) + " % d'un coeur, cout max " + juce::String (maxCostSeen));
+        check ("Briques : une icone et un texte anglais pour chacune", texts.isEmpty(), texts.joinIntoString (" ; "));
+
+        // quelques briques font vraiment ce qu'elles annoncent
+        {
+            auto level = [&] (const char* id, double freq, std::initializer_list<std::pair<const char*, float>> settings, double measure)
+            {
+                auto m = makeBlock (id);
+                for (auto& [name, v] : settings)
+                    if (auto* p = findParam (*m, name))
+                        p->setValueNotifyingHost (p->convertTo0to1 (v));
+                m->prepareToPlay (sr, 480);
+                juce::MidiBuffer midi;
+                double re = 0.0, im = 0.0;
+                int n = 0;
+                juce::AudioBuffer<float> a (2, 480);
+                for (int k = 0; k < 200; ++k)
+                {
+                    for (int i = 0; i < 480; ++i)
+                        for (int c = 0; c < 2; ++c)
+                            a.setSample (c, i, 0.5f * (float) std::sin (juce::MathConstants<double>::twoPi * freq * (k * 480 + i) / sr));
+                    m->processBlock (a, midi);
+                    for (int i = 0; i < 480 && k >= 100; ++i, ++n)
+                    {
+                        const double w = juce::MathConstants<double>::twoPi * measure * (k * 480 + i) / sr;
+                        re += a.getSample (0, i) * std::cos (w);
+                        im += a.getSample (0, i) * std::sin (w);
+                    }
+                }
+                return (float) juce::Decibels::gainToDecibels (2.0 * std::sqrt (re * re + im * im) / n / 0.5);
+            };
+            const float lowPass = level ("fx:lowpass", 100.0, { { "freq", 1000.0f } }, 100.0), lowStop = level ("fx:lowpass", 8000.0, { { "freq", 1000.0f } }, 8000.0);
+            const float highStop = level ("fx:highpass", 50.0, { { "freq", 500.0f } }, 50.0), bell = level ("fx:bell", 1000.0, { { "freq", 1000.0f }, { "boost", 6.0f } }, 1000.0);
+            const float hum = level ("fx:notch", 50.0, { { "freq", 50.0f } }, 50.0), shelf = level ("fx:tilt", 60.0, { { "tilt", 0.0f }, { "bass", 6.0f } }, 60.0);
+            const float shelfHigh = level ("fx:tilt", 12000.0, { { "tilt", 0.0f }, { "air", -6.0f } }, 12000.0);
+            float octave = -100.0f;                         // la note obtenue peut s'ecarter de quelques Hz
+            for (double f = 870.0; f <= 890.0; f += 1.0)
+                octave = juce::jmax (octave, level ("fx:pitch", 440.0, { { "shift", 12.0f } }, f));
+            check ("Briques : filtres, cloche, plateaux et hauteur font ce qu'ils annoncent",
+                   std::abs (lowPass) < 0.5f && lowStop < -50.0f && highStop < -50.0f && std::abs (bell - 6.0f) < 0.3f && hum < -30.0f && std::abs (shelf - 6.0f) < 0.5f && std::abs (shelfHigh + 6.0f) < 0.5f && octave > -6.0f,
+                   juce::StringArray { juce::String (lowPass, 1), juce::String (lowStop, 1), juce::String (highStop, 1), juce::String (bell, 1), juce::String (hum, 1), juce::String (shelf, 1), juce::String (shelfHigh, 1), juce::String (octave, 1) }.joinIntoString (" / "));
+        }
+
+        // code abime au hasard : jamais de plantage
+        {
+            juce::Random rnd (99);
+            int kept = 0;
+            for (int k = 0; k < 1500; ++k)
+            {
+                auto code = juce::String::fromUTF8 (scriptBricks()[(size_t) k % scriptBricks().size()].code);
+                for (int j = 0; j < 1 + k % 4; ++j)
+                {
+                    const int at = rnd.nextInt (code.length());
+                    code = code.replaceSection (at, rnd.nextInt (6), juce::String::charToString ((juce::juce_wchar) "(){}[]+-*/=,;?:\"0123456789.xyabc\n #"[rnd.nextInt (36)]));
+                }
+                ScriptModule m ("t", "code", code, false);
+                if (! m.program().ok)
+                    continue;
+                ++kept;
+                m.prepareToPlay (sr, 64);
+                juce::AudioBuffer<float> b (2, 64);
+                b.clear();
+                b.setSample (0, 3, 1.0f);
+                juce::MidiBuffer midi;
+                m.processBlock (b, midi);
+                m.processBlock (b, midi);
+            }
+            check ("Code : 1500 programmes abimes au hasard, aucun plantage", true, juce::String (kept) + " encore valables, joues sans probleme");
+        }
+    }
+
+    // ---- Modules crees a partir de rien
+    {
+        auto sound = [&] (juce::AudioProcessor& m)
+        {
+            m.setPlayConfigDetails (2, 2, sr, 480);
+            m.prepareToPlay (sr, 480);
+            juce::AudioBuffer<float> a (2, 480);
+            juce::MidiBuffer midi;
+            std::vector<float> all;
+            for (int k = 0; k < 60; ++k)
+            {
+                for (int i = 0; i < 480; ++i)
+                {
+                    const double t = (k * 480 + i) / sr;
+                    a.setSample (0, i, 0.3f * (float) std::sin (t * 1382.0));
+                    a.setSample (1, i, 0.2f * (float) std::sin (t * 4021.0));
+                }
+                m.processBlock (a, midi);
+                for (int c = 0; c < 2; ++c)
+                    all.insert (all.end(), a.getReadPointer (c), a.getReadPointer (c) + 480);
+            }
+            return all;
+        };
+        auto gap = [] (const std::vector<float>& a, const std::vector<float>& b)
+        {
+            float d = a.size() == b.size() ? 0.0f : 1000.0f;
+            for (size_t i = 0; i < juce::jmin (a.size(), b.size()); ++i)
+                d = juce::jmax (d, std::abs (a[i] - b[i]));
+            return d;
+        };
+        auto kinds = [] (const CreatorModel& m) { juce::StringArray s; for (auto& b : m.module.blocks) s.add (b.kind); return s.joinIntoString (" "); };
+
+        juce::String e;
+        CreatorModel model { PbModule() };
+        bool added = true;
+        for (auto* k : { "fx:fuzz", "gain", "fx:echo", "eq8" })
+            added = added && model.addBlock (k, {}, e);
+        for (auto& r : model.rows)
+            if (r.block == 0 && r.param->paramID == "drive")
+                r.current = r.param->convertTo0to1 (12.0f);
+        const int shown = model.numControls();
+        model.moveBlock (0, 1);
+        const auto order = kinds (model);
+        const bool followed = std::any_of (model.rows.begin(), model.rows.end(), [] (const CreatorModel::Row& r) { return r.block == 1 && r.param->paramID == "drive" && r.mode == CreatorModel::own && std::abs (r.param->convertFrom0to1 (r.current) - 12.0f) < 0.1f; });
+        model.removeBlock (2);
+        check ("Creation : ajouter, deplacer et retirer des briques garde les reglages", added && shown == 7 && order == "gain fx:fuzz fx:echo eq8" && followed && kinds (model) == "gain fx:fuzz eq8" && isChain (model.module),
+               juce::String (shown) + " boutons ; " + order + " ; " + kinds (model));
+
+        // la chaine sonne comme les briques l'une apres l'autre
+        model.removeBlock (2);
+        model.module.name = "Deux briques";
+        const auto built = model.build();
+        const auto read = readModuleText (writeModuleText (built));
+        CommunityModule whole (built);
+        const auto one = sound (whole);
+        std::vector<float> two;
+        {
+            Graph g;
+            auto a = makeBlock ("gain"), b = makeBlock ("fx:fuzz");
+            if (auto* p = findParam (*b, "drive")) p->setValueNotifyingHost (p->convertTo0to1 (12.0f));
+            g.setPlayConfigDetails (2, 2, sr, 480);
+            auto na = g.addNode (std::make_unique<Graph::AudioGraphIOProcessor> (Graph::AudioGraphIOProcessor::audioInputNode)), nz = g.addNode (std::make_unique<Graph::AudioGraphIOProcessor> (Graph::AudioGraphIOProcessor::audioOutputNode));
+            auto n1 = g.addNode (std::move (a)), n2 = g.addNode (std::move (b));
+            link (g, na, n1); link (g, n1, n2); link (g, n2, nz);
+            two = sound (g);
+        }
+        check ("Creation : le module sonne comme ses briques l'une apres l'autre", read.ok && gap (one, two) < 1.0e-4f, read.error + " ecart " + juce::String (gap (one, two), 6));
+
+        // du code : les reglages qui existent encore gardent leur valeur
+        const bool coded = model.addBlock ("code", CodePage::starter(), e);
+        const int at = (int) model.module.blocks.size() - 1;
+        for (auto& r : model.rows)
+            if (r.block == at && r.param->paramID == "wet")
+                r.current = 0.25f;
+        model.setCode (at, "// Le mien\nparam wet = 50, 0, 100, \"%\", \"Dosage\"\nparam plus = 1, 0, 2\nchannel { x = x * plus * wet / 100 }");
+        bool kept = false, fresh = false, old = false;
+        for (auto& r : model.rows)
+            if (r.block == at)
+            {
+                kept = kept || (r.param->paramID == "wet" && std::abs (r.current - 0.25f) < 0.001f && r.mode == CreatorModel::own);
+                fresh = fresh || (r.param->paramID == "plus" && r.mode == CreatorModel::own);
+                old = old || r.param->paramID == "drive";
+            }
+        const auto withCode = readModuleText (writeModuleText (model.build()));
+        check ("Creation : changer le code garde les reglages communs et montre les nouveaux", coded && kept && fresh && ! old && withCode.ok && withCode.module.blocks.back().code.startsWith ("// Le mien")
+                   && blockName ("code", withCode.module.blocks.back().code) == "Le mien", withCode.error);
+
+        // trop de briques : refus explique
+        CreatorModel full { PbModule() };
+        juce::String why;
+        int n = 0;
+        while (n < 60 && full.addBlock ("fx:vowel", {}, why))
+            ++n;
+        check ("Creation : un module plein refuse une brique de plus, avec une explication", n > 3 && n <= pbm::maxBlocks && why.isNotEmpty() && readModuleText (writeModuleText ([&] { auto m = full.build(); m.name = "x"; return m; }())).ok,
+               juce::String (n) + " briques");
+
+        // fichiers pieges avec du code
+        {
+            auto file = [] (const juce::String& block)
+            {
+                return "{\"format\":\"patchbay-module\",\"version\":1,\"name\":\"X\",\"sound\":{\"blocks\":[" + block + "],\"cables\":[[-1,0,0,0],[0,0,-1,0]]}}";
+            };
+            const auto memory = juce::StringArray { file ("{\"kind\":\"code\",\"code\":\"buffer b = 2000000\\nleft = b[0]\"},{\"kind\":\"code\",\"code\":\"buffer b = 2000000\\nleft = b[0]\"}") };
+            const bool refused = ! readModuleText (file ("{\"kind\":\"code\"}")).ok && ! readModuleText (file ("{\"kind\":\"code\",\"code\":\"left = \"}")).ok && ! readModuleText (file ("{\"kind\":\"code\",\"code\":7}")).ok
+                                 && ! readModuleText (file ("{\"kind\":\"fx:inconnu\"}")).ok && ! readModuleText (memory[0]).ok
+                                 && ! readModuleText (file ("{\"kind\":\"code\",\"code\":\"repeat (64) { repeat (64) { left = tanh (left) } }\"}")).ok;
+            const auto good = readModuleText (file ("{\"kind\":\"code\",\"code\":\"left = left * 0.5\"}"));
+            check ("Fichiers pieges : code absent, faux, trop lourd ou trop gourmand : refuse ; code correct : accepte", refused && good.ok, good.error);
+        }
+
+        // une brique sortie d'un module, puis reprise dans un autre
+        {
+            Graph g;
+            g.enableAllBuses();
+            auto in = g.addNode (std::make_unique<InputModule>());
+            auto mid = g.addNode (std::make_unique<CommunityModule> (built));
+            auto out = g.addNode (std::make_unique<OutputModule>());
+            link (g, in, mid); link (g, mid, out);
+            const bool open = explodeModule (g, mid->nodeID);
+            std::vector<Graph::NodeID> all;
+            CommunityModule* alone = nullptr;
+            Graph::NodeID aloneId;
+            for (int i = 0; i < g.getNumNodes(); ++i)
+            {
+                all.push_back (g.getNode (i)->nodeID);
+                if (auto* c = dynamic_cast<CommunityModule*> (g.getNode (i)->getProcessor())) { alone = c; aloneId = g.getNode (i)->nodeID; }
+            }
+            const bool single = alone != nullptr && asSingleBlock (*alone).has_value() && alone->definition().controls.size() == 5 && ! explodeModule (g, aloneId);
+            auto again = extractModule (g, all);
+            again.module.name = "Deux briques";
+            CommunityModule rebuilt (again.module);
+            check ("Creation : ouvert en boites, une brique reste utilisable et peut etre reprise dans un module", open && g.getNumNodes() == 4 && single && again.ok && again.module.blocks.size() == 2 && gap (one, sound (rebuilt)) < 1.0e-4f, again.error);
+        }
+
+        // la fenetre, comme un utilisateur : briques, puis code, puis enregistrer
+        {
+            ModuleCreatorContent w { CreatorRequest() };
+            w.setSize (1080, 760);
+            int saves = 0, tries = 0;
+            PbModule result;
+            w.onSave = [&] (const PbModule& m, bool, juce::String&) { ++saves; result = m; return true; };
+            w.onTry = [&] (const PbModule&) { ++tries; };
+            w.save();
+            const bool emptyRefused = saves == 0 && w.getMessage().isNotEmpty() && ! w.isDirty();
+            w.addBrick ("fx:robot");
+            w.addBrick ("reverb");
+            w.addCode();
+            w.settle();
+            const bool three = kinds (w.getModel()) == "fx:robot reverb code" && w.getCode().currentBlock() == 2 && w.isDirty();
+            w.getCode().setText ("left = oups (");
+            w.getModel().module.name = "Fenetre";
+            w.save();
+            const bool wrongRefused = saves == 0 && w.getCode().hasError() && w.getMessage().isNotEmpty();
+            w.getCode().setText ("// Moitie\nparam g = 50, 0, 100, \"%\", \"G\"\nchannel { x = x * g / 100 }");
+            w.settle();
+            w.getCode().showBlock (0);                                                 // le code d'une brique, modifie, devient du code
+            const bool brickText = w.getCode().getText().contains ("carrier");
+            w.getCode().setText (w.getCode().getText().replace ("1.5", "1.2"));
+            w.settle();
+            const bool converted = kinds (w.getModel()) == "code reverb code" && blockName ("code", w.getModel().module.blocks[0].code) == fr ("Robot");
+            for (int p = ModuleCreatorContent::numPages; --p >= 0;)
+                w.showPage (p);
+            w.getSound().onMove (2, 1);
+            w.getSound().onRemove (0);
+            w.settle();
+            const bool moved = kinds (w.getModel()) == "code reverb" && w.getCode().hasError() == false;
+            w.tryIt();
+            w.save();
+            const auto r = readModuleText (writeModuleText (result));
+            check ("Fenetre de creation : vide refuse, briques, code faux refuse, code corrige, enregistre", emptyRefused && three && wrongRefused && brickText && converted && moved && tries == 1 && saves == 1 && r.ok && ! w.isDirty(),
+                   juce::StringArray { emptyRefused ? "" : "vide", three ? "" : "trois", wrongRefused ? "" : "faux", brickText ? "" : "texte", converted ? "" : "converti", moved ? "" : "deplace " + kinds (w.getModel()) }.joinIntoString (" ") + r.error + w.getMessage());
+
+            auto& pick = w.getPicker();
+            const int all = pick.numShown();
+            pick.setGroup (3);
+            const int movement = pick.numShown();
+            pick.setSearch (fr ("Robot"));
+            check ("Fenetre de creation : catalogue de briques, rubriques et recherche, beaucoup d'icones", all == (int) scriptBricks().size() + 18 && movement >= 8 && pick.numShown() >= 1 && pick.numShown() < 6 && w.getLook().numIcons() > 110,
+                   juce::String (all) + " briques, " + juce::String (movement) + " en mouvement, " + juce::String (w.getLook().numIcons()) + " icones");
+        }
+
+        // apparence : tous les styles, tailles et ecrans
+        {
+            juce::StringArray bad;
+            for (int style = 0; style < 3; ++style)
+                for (int face = 0; face < 3; ++face)
+                    for (int screen = 0; screen < 4; ++screen)
+                    {
+                        auto m = built;
+                        m.style = style; m.face = face; m.screen = screen; m.size = (face + screen) % 3;
+                        const auto r = readModuleText (writeModuleText (m));
+                        CommunityModule c (r.ok ? r.module : m);
+                        auto p = c.createPanel();
+                        p->setMetrics (22, 12.0f);
+                        const int w = c.preferredBodyWidth (230);
+                        p->setSize (w, p->heightForWidth (w));
+                        const auto image = p->createComponentSnapshot (p->getLocalBounds());
+                        if (! r.ok || r.module.style != style || r.module.face != face || r.module.screen != screen || r.module.size != m.size || p->getHeight() < 22 || ! image.isValid())
+                            bad.add (juce::String (style) + juce::String (face) + juce::String (screen));
+                    }
+            check ("Creation : 36 apparences enregistrees, relues et dessinees", bad.isEmpty(), bad.joinIntoString (" "));
+        }
+
+        // deux dossiers : les miens, et ceux des autres
+        {
+            auto& lib = PbLibrary::get();
+            const auto realFolder = lib.folder;
+            lib.folder = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("pb-selftest-folders");
+            lib.folder.deleteRecursively();
+            auto other = built;
+            other.name = "Recu";
+            const bool ok = lib.install (writeModuleText (built), e) && lib.install (writeModuleText (other), e, {}, nullptr, true);
+            const auto keep = currentLanguage();
+            currentLanguage() = Language::french;
+            LibraryPanel left;
+            left.setSize (216, 900);
+            const auto rows = left.describeRows();
+            lib.folder.deleteRecursively();
+            lib.reload();
+            left.refreshPlugins();
+            const auto none = left.describeRows();
+            currentLanguage() = keep;
+            const int mine = rows.indexOf ("[Mes modules] 1"), shop = rows.indexOf (juce::String (juce::CharPointer_UTF8 ("[Boutique et partagés] 1")));
+            check ("Panneau de gauche : un dossier pour mes modules, un autre pour la boutique et les modules recus",
+                   ok && mine >= 0 && rows[mine + 1] == "Deux briques" && shop == mine + 2 && rows[shop + 1] == "Recu" && none.contains ("[Mes modules] 0") && ! none.contains ("Recu"), rows.joinIntoString (", "));
+            lib.folder = realFolder;
+            lib.reload();
+        }
+    }
+
+    // ---- Boutons ronds des petits modules
+    {
+        const juce::StringArray round { "input", "output", "vbanin", "vbanout", "gain", "eq3", "stereo", "denoise", "sat", "delay", "exciter", "xfeed" },
+                                lines { "deess", "reverb", "chorus", "phaser", "mbcomp", "comp", "gate", "limiter", "bassctl" };
+        juce::StringArray bad;
+        std::function<void (juce::Component&, int&, int&)> count = [&] (juce::Component& c, int& rotary, int& straight)
+        {
+            for (auto* k : c.getChildren())
+                if (auto* s = dynamic_cast<juce::Slider*> (k))
+                    ++(s->isRotary() ? rotary : straight);
+                else
+                    count (*k, rotary, straight);
+        };
+        for (auto& info : catalogue())
+        {
+            const juce::String id (info.id);
+            auto m = info.create();
+            auto p = m->createPanel();
+            int r = 0, s = 0;
+            count (*p, r, s);
+            if ((round.contains (id) && (r == 0 || s > 0)) || (lines.contains (id) && r > 0))
+                bad.add (id + " " + juce::String (r) + " ronds, " + juce::String (s) + " curseurs");
+
+            // toutes les tailles, et une boite retrecie ou elargie : rien ne deborde, rien ne se recouvre
+            if (! round.contains (id) && id != "sysvol")
+                continue;
+            for (auto& size : allMetrics())
+                for (int w : { 134, m->preferredBodyWidth (size.bodyW) - 16, 500 })
+                {
+                    p->setMetrics (size.rowH, size.font);
+                    p->setSize (w, p->heightForWidth (w));
+                    auto* inside = p.get();
+                    for (auto* k : p->getChildren())
+                        if (auto* pp = dynamic_cast<ParameterPanel*> (k))
+                            inside = pp;
+                    const auto& kids = inside->getChildren();
+                    for (int a = 0; a < kids.size(); ++a)
+                    {
+                        const auto ra = kids[a]->getBounds();
+                        if (! inside->getLocalBounds().contains (ra) || ra.getWidth() < 20 || ra.getHeight() < 10)
+                            bad.add (id + " deborde a " + juce::String (w) + " : " + ra.toString());
+                        for (int b = a + 1; b < kids.size(); ++b)
+                            if (ra.intersects (kids[b]->getBounds()))
+                                bad.add (id + " se recouvre a " + juce::String (w));
+                    }
+                }
+        }
+        check ("Boutons ronds : sur les petits modules seulement, sans rien qui deborde", bad.isEmpty(), bad.isEmpty() ? juce::String (round.size()) + " modules" : bad.joinIntoString (" ; "));
+
+        // les boites Entree et Sortie n'ont pas grandi : les circuits deja ranges restent ranges
+        InputModule in;
+        ParameterPanel panel (in);
+        panel.setMetrics (22, 12.0f);
+        juce::Slider* knob = nullptr;
+        for (auto* k : panel.getChildren())
+            if (auto* s = dynamic_cast<juce::Slider*> (k)) knob = s;
+        if (knob != nullptr)
+            knob->setValue (-9.0, juce::sendNotificationSync);
+        check ("Boutons ronds : l'Entree garde sa taille et le bouton regle bien le gain", panel.heightForWidth (214) == 66 && std::abs (in.gainDb->get() + 9.0f) < 0.05f && knob->getTextFromValue (-9.0) == "-9.0 dB", juce::String (panel.heightForWidth (214)) + " px");
+    }
+
+    // ---- Volume systeme (avec un faux PC : le vrai volume n'est jamais touche)
+    {
+        const auto before = volumeBackendFactory();
+        volumeBackendFactory() = [] { return std::make_unique<FakeVolume>(); };
+        auto& pc = FakeVolume::pc();
+        pc.volume = 0.30f; pc.muted = false; pc.plugged = true; pc.writes = 0;
+        auto until = [] (std::function<bool()> done) { for (int i = 0; i < 250 && ! done(); ++i) juce::Thread::sleep (10); return done(); };
+
+        Graph g;
+        ViewState view;
+        auto n = g.addNode (std::make_unique<SystemVolumeModule>());
+        auto& m = *dynamic_cast<SystemVolumeModule*> (n->getProcessor());
+        auto panel = m.createPanel();
+        auto& p = *dynamic_cast<SystemVolumePanel*> (panel.get());
+        const bool seen = until ([&] { p.refresh(); return p.knob.getValue() == 30.0; });
+        const bool quiet = pc.writes == 0;                                          // afficher ne change rien
+        p.knob.setValue (62.0, juce::sendNotificationSync);
+        const bool turned = until ([&] { return std::abs (pc.volume - 0.62f) < 0.001f; });
+        p.mute.onClick();
+        const bool cutNow = until ([&] { return pc.muted.load(); }) && p.mute.getToggleState();
+        p.mute.onClick();
+        const bool backOn = until ([&] { return ! pc.muted.load(); });
+        juce::Thread::sleep (250);
+        pc.volume = 0.11f;                                                          // changement fait ailleurs dans Windows
+        const bool followed = until ([&] { p.refresh(); return p.knob.getValue() == 11.0; });
+        const bool showsLevel = until ([&] { return m.level[0].load() > 0.3f && m.level[1].load() > 0.2f; });
+        check ("Volume systeme : suit Windows, regle le volume, coupe et remet le son", seen && quiet && turned && cutNow && backOn && followed && showsLevel,
+               juce::String (pc.volume.load(), 2) + " / " + juce::StringArray { seen ? "" : "vu", quiet ? "" : "muet", turned ? "" : "tourne", cutNow ? "" : "coupe", backOn ? "" : "remis", followed ? "" : "suivi", showsLevel ? "" : "niveau" }.joinIntoString (" "));
+
+        const int writes = pc.writes;
+        auto xml = saveCircuit (g, view);
+        Graph other;
+        const bool loaded = loadCircuit (other, *xml, view) && other.getNumNodes() == 1;
+        auto* copy = loaded ? dynamic_cast<SystemVolumeModule*> (other.getNode (0)->getProcessor()) : nullptr;
+        auto copyPanel = copy != nullptr ? copy->createPanel() : nullptr;
+        const bool alive = copy != nullptr && until ([&] { return copy->present.load(); });
+        check ("Volume systeme : ouvrir un circuit ne change jamais le volume du PC", alive && pc.writes == writes && ! xml->toString().contains ("0.11"), juce::String (pc.writes - writes) + " ecriture");
+        check ("Volume systeme : pas de prise, et le son du circuit n'est pas gene", m.getTotalNumInputChannels() == 0 && m.getTotalNumOutputChannels() == 0 && ! isAllowedBlock ("sysvol"), "");
+
+        pc.plugged = false;
+        const bool gone = until ([&] { p.refresh(); return ! p.knob.isEnabled(); });
+        p.knob.setValue (90.0, juce::sendNotificationSync);
+        juce::Thread::sleep (60);
+        pc.plugged = true;
+        m.setDevice ("absent");
+        juce::Thread::sleep (60);
+        const bool absent = ! m.present.load();
+        m.setDevice ("Casque");
+        const bool again = until ([&] { return m.present.load(); });
+        check ("Volume systeme : appareil debranche puis rebranche, sans saut de volume", gone && absent && again && std::abs (pc.volume - 0.11f) < 0.001f, juce::String (pc.volume.load(), 2));
+        copyPanel.reset();
+        panel.reset();
+        g.clear();
+        other.clear();
+        volumeBackendFactory() = before;
+    }
+
+    runShopTests ([&check] (const juce::String& n, bool ok, const juce::String& d) { check (n, ok, d); });
+
+    // ---- Menu du clic droit : des dossiers, ouverts au survol et refermes en sortant
+    {
+        juce::PopupMenu menu;
+        fillAddMenu (menu, 1, communityIndexBase + 1, pluginIndexBase + 1);
+        int folders = 0, loose = 0, modules = 0;
+        std::set<int> ids;
+        for (juce::PopupMenu::MenuItemIterator it (menu); it.next();)
+        {
+            auto& item = it.getItem();
+            if (item.subMenu == nullptr) { loose += item.isSeparator ? 0 : 1; continue; }
+            ++folders;
+            for (juce::PopupMenu::MenuItemIterator in (*item.subMenu); in.next();)
+                if (in.getItem().itemID > 0 && in.getItem().itemID <= (int) catalogue().size() && in.getItem().image != nullptr)
+                {
+                    ++modules;
+                    ids.insert (in.getItem().itemID);
+                }
+        }
+        check ("Clic droit : tous les modules sont dans des dossiers", loose == 0 && folders >= numCategories + 1 && modules == (int) catalogue().size() && ids.size() == catalogue().size(),
+               juce::String (folders) + " dossiers, " + juce::String (modules) + " modules");
+
+        // vrais menus JUCE, dans un cadre qui n'est pas a l'ecran
+        juce::Component frame;
+        frame.setSize (900, 700);
+        const auto before = MenuAutoClose::openMenus().size();
+        menu.showMenuAsync (juce::PopupMenu::Options().withParentComponent (&frame), [] (int) {});
+        auto* root = juce::Component::getCurrentlyModalComponent();
+        const juce::KeyPress down (juce::KeyPress::downKey), right (juce::KeyPress::rightKey);
+        auto opened = [&] { return MenuAutoClose::openMenus().size() - before; };
+        root->keyPressed (down);
+        root->keyPressed (right);
+        const bool one = opened() == 2;
+        MenuAutoClose closer;
+        closer.step (false, 1000);
+        closer.step (false, 5000);
+        const bool keyboard = opened() == 2;                                  // ouvert au clavier, souris ailleurs : reste ouvert
+        closer.step (true, 5100);
+        closer.step (false, 5200);
+        const bool patient = opened() == 2;                                   // sortie tres breve : reste ouvert
+        closer.step (false, 5100 + MenuAutoClose::delayMs);
+        const bool closed = opened() == 1 && root->isVisible() && juce::Component::getCurrentlyModalComponent() == root;
+        root->keyPressed (right);
+        const bool again = opened() == 2;
+        closer.step (true, 6000);
+        closer.step (false, 7000);
+        const bool closedAgain = opened() == 1;
+        root->keyPressed (juce::KeyPress (juce::KeyPress::escapeKey));
+        check ("Clic droit : un dossier se referme quand la souris sort, et peut se rouvrir", one && keyboard && patient && closed && again && closedAgain && opened() == 0,
+               juce::StringArray { one ? "" : "ouvrir", keyboard ? "" : "clavier", patient ? "" : "delai", closed ? "" : "fermer", again ? "" : "rouvrir", closedAgain ? "" : "refermer" }.joinIntoString (" "));
     }
 
     report << (allOk ? "\nTOUS LES TESTS SONT PASSES\n" : "\nDES TESTS ONT ECHOUE\n");

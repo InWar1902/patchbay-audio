@@ -4,6 +4,7 @@
 #include "Look.h"
 #include "ModuleIcons.h"
 #include "PluginHost.h"
+#include "ModuleFile.h"
 #include <set>
 
 // Panneau de gauche : modules et plugins ranges dans des dossiers (un par categorie). Clic sur un dossier = ouvrir / fermer.
@@ -16,6 +17,9 @@ class LibraryPanel : public juce::Component, private juce::TextEditor::Listener
 public:
     std::function<void (int)> onAdd;                // index : module du catalogue, ou pluginIndexBase + position dans la liste des plugins
     std::function<void()> onOpenPluginSettings;     // ligne "Ajouter des plugins..."
+    std::function<void()> onCreateModule, onImportModule;      // lignes "Creer un module..." et "Importer un module..."
+    std::function<void()> onOpenShop;               // ligne "Ouvrir la boutique..."
+    std::function<void (int)> onModuleMenu;                    // clic droit sur un module cree (position dans PbLibrary)
     std::function<void()> onFoldersChanged;         // un dossier a ete ouvert ou ferme (pour s'en souvenir)
 
     LibraryPanel()
@@ -26,11 +30,22 @@ public:
         search.setIndents (12, 7);
         search.setJustification (juce::Justification::centredLeft);
         search.setBorder (juce::BorderSize<int> (0));
+        openFolders.insert ("made:mine");
+        openFolders.insert ("made:shared");
         refreshTheme();
         rebuildRows();
     }
 
     void refreshPlugins() { rebuildRows(); }
+
+    // Ouvre le dossier ou un module vient d'etre range.
+    void revealCreated (bool shared)
+    {
+        openFolders.insert (shared ? "made:shared" : "made:mine");
+        rebuildRows();
+        if (onFoldersChanged)
+            onFoldersChanged();
+    }
 
     void scrollToEnd() { scrollY = 100000; clampScroll(); repaint(); }   // pour --snapshot
 
@@ -72,7 +87,7 @@ public:
         juce::StringArray a;
         for (auto& r : rows)
             if (r.folder)                          a.add ("[" + r.text + "] " + juce::String (r.count));
-            else if (! r.header && ! r.action)     a.add (r.text);
+            else if (! r.header && ! r.action && ! r.note) a.add (r.text);
         return a;
     }
 
@@ -144,11 +159,17 @@ public:
 
                     g.setColour (t.text.withAlpha (0.92f));
                     g.setFont (juce::Font (juce::FontOptions (13.5f)));
-                    g.drawText (r.text, (int) row.getX() + 50, r.y, getWidth() - 100, r.h, juce::Justification::centredLeft, true);
+                    g.drawFittedText (r.text, (int) row.getX() + 50, r.y, getWidth() - 92, r.h, juce::Justification::centredLeft, 1, 0.85f);
                     g.setColour (t.textDim);
                     g.setFont (juce::Font (juce::FontOptions (11.5f)));
                     g.drawText (juce::String (r.count), (int) row.getRight() - 40, r.y, 30, r.h, juce::Justification::centredRight);
                 }
+            }
+            else if (r.note)
+            {
+                g.setColour (t.textDim);
+                g.setFont (juce::Font (juce::FontOptions (12.0f)));
+                g.drawFittedText (r.text, 36, r.y, getWidth() - 52, r.h, juce::Justification::centredLeft, 2, 0.9f);
             }
             else if (r.header)
             {
@@ -170,7 +191,7 @@ public:
                     g.drawRoundedRectangle (row.reduced (0.5f), 8.0f, 1.0f);
                 }
                 const float ind = 14.0f;                 // decale : range dans son dossier
-                drawModuleChip (g, iconKind (r.index), r.family, { row.getX() + 7.0f + ind, row.getCentreY() - 11.0f, 22.0f, 22.0f });
+                drawModuleChip (g, iconKind (r.index), r.family, { row.getX() + 7.0f + ind, row.getCentreY() - 11.0f, 22.0f, 22.0f }, chipColour (r.index));
                 g.setColour (i == hover ? t.text : t.text.withAlpha (0.88f));
                 g.setFont (juce::Font (juce::FontOptions (13.5f)));
                 g.drawText (r.text, (int) (row.getX() + 38.0f + ind), r.y, getWidth() - 62 - (int) ind, r.h, juce::Justification::centredLeft, true);
@@ -234,8 +255,15 @@ public:
             else if (r.action)
             {
                 pressed = -1;
-                if (onOpenPluginSettings)
-                    onOpenPluginSettings();
+                auto& callback = r.key == "create" ? onCreateModule : r.key == "import" ? onImportModule : r.key == "shop" ? onOpenShop : onOpenPluginSettings;
+                if (callback)
+                    callback();
+            }
+            else if (e.mods.isPopupMenu())
+            {
+                pressed = -1;
+                if (r.index >= communityIndexBase && onModuleMenu)
+                    onModuleMenu (r.index - communityIndexBase);
             }
         }
     }
@@ -250,7 +278,7 @@ public:
         if (r.folder || r.action)
             return;
         if (auto* container = juce::DragAndDropContainer::findParentDragContainerFor (this))
-            container->startDragging (juce::var (r.index), this, juce::ScaledImage (makeDragImage (r.text, iconKind (r.index), r.family)), false);
+            container->startDragging (juce::var (r.index), this, juce::ScaledImage (makeDragImage (r.text, iconKind (r.index), r.family, chipColour (r.index))), false);
     }
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
@@ -272,11 +300,25 @@ private:
         Family family;
         int y, h;
         bool folder = false, action = false;   // dossier (clic = ouvrir / fermer) ; ligne d'action
+        bool note = false;                     // petit texte dans un dossier vide
         juce::String key;                      // identifiant du dossier (ne depend pas de la langue)
         int count = 0;
     };
 
-    static juce::String iconKind (int index) { return index >= 0 && index < (int) catalogue().size() ? catalogue()[(size_t) index].id : "plugin"; }
+    static const PbLibraryEntry* created (int index)
+    {
+        const auto& l = PbLibrary::get().entries();
+        const int i = index - communityIndexBase;
+        return i >= 0 && i < (int) l.size() ? &l[(size_t) i] : nullptr;
+    }
+    static juce::Colour chipColour (int index) { auto* e = created (index); return e != nullptr ? e->module.colour : juce::Colour(); }
+    static juce::String iconKind (int index)
+    {
+        if (auto* e = created (index))
+            return e->module.icon;
+        return builtInKind (index);
+    }
+    static juce::String builtInKind (int index) { return index >= 0 && index < (int) catalogue().size() ? catalogue()[(size_t) index].id : "plugin"; }
     static juce::String moduleFolderKey (int cat) { return "mod:" + juce::String (juce::CharPointer_UTF8 (categoryNames()[cat])); }
     static juce::String pluginFolderKey (const juce::PluginDescription& d) { return "plug:" + pluginCategoryKey (d); }
 
@@ -287,7 +329,7 @@ private:
             return -1;
         const int y = mouseY + scrollY;
         for (int i = 0; i < (int) rows.size(); ++i)
-            if (! rows[(size_t) i].header && y >= rows[(size_t) i].y && y < rows[(size_t) i].y + rows[(size_t) i].h)
+            if (! rows[(size_t) i].header && ! rows[(size_t) i].note && y >= rows[(size_t) i].y && y < rows[(size_t) i].y + rows[(size_t) i].h)
                 return i;
         return -1;
     }
@@ -326,6 +368,63 @@ private:
                     rows.push_back ({ false, fr (info.name), i, info.family, y, 34 });
                     y += 34;
                 }
+        }
+
+        // Modules crees (fichiers .pbmodule)
+        {
+            const auto& mine = PbLibrary::get().entries();
+            std::vector<int> ids;                                   // resultats de recherche, ou tout
+            for (int i = 0; i < (int) mine.size(); ++i)
+                if (! searching || mine[(size_t) i].module.name.containsIgnoreCase (filter) || mine[(size_t) i].module.author.containsIgnoreCase (filter))
+                    ids.push_back (i);
+
+            if (! searching || ! ids.empty())
+            {
+                rows.push_back ({ true, fr ("Modules créés"), -1, Family::fx, y, 30 });
+                y += 36;
+            }
+            auto action = [&] (const juce::String& text, const char* key)
+            {
+                Row a { false, text, -1, Family::fx, y, 30 };
+                a.action = true;
+                a.key = key;
+                rows.push_back (a);
+                y += 30;
+            };
+            if (! searching)
+            {
+                action (fr ("Créer un module…"), "create");
+                action (fr ("Ouvrir la boutique…"), "shop");
+            }
+            for (bool shared : { false, true })
+            {
+                Row f { false, shared ? fr ("Boutique et partagés") : fr ("Mes modules"), -1, shared ? Family::tools : Family::fx, y, 32 };
+                f.folder = true;
+                f.key = shared ? "made:shared" : "made:mine";
+                for (int i : ids)
+                    f.count += mine[(size_t) i].shared == shared ? 1 : 0;
+                if (searching && f.count == 0)
+                    continue;
+                rows.push_back (f);
+                y += 32;
+                if (! searching && openFolders.count (f.key) == 0)
+                    continue;
+                for (int i : ids)
+                    if (mine[(size_t) i].shared == shared)
+                    {
+                        rows.push_back ({ false, mine[(size_t) i].module.name, communityIndexBase + i, Family::fx, y, 34 });
+                        y += 34;
+                    }
+                if (f.count == 0)
+                {
+                    Row n { false, shared ? fr ("Vide. Va voir la boutique !") : fr ("Vide. Crée ton premier module !"), -1, Family::fx, y, 34 };
+                    n.note = true;
+                    rows.push_back (n);
+                    y += 34;
+                }
+            }
+            if (! searching)
+                action (fr ("Importer un module…"), "import");
         }
 
         // Plugins VST3 : un dossier par categorie
@@ -387,7 +486,7 @@ private:
 
     void textEditorTextChanged (juce::TextEditor&) override { rebuildRows(); }
 
-    static juce::Image makeDragImage (const juce::String& text, const juce::String& kind, Family fam)
+    static juce::Image makeDragImage (const juce::String& text, const juce::String& kind, Family fam, juce::Colour custom)
     {
         constexpr int w = 190, h = 40, m = 6;
         juce::Image img (juce::Image::ARGB, w, h, true);
@@ -397,7 +496,7 @@ private:
         g.setGradientFill (juce::ColourGradient::vertical (theme().node.brighter (0.12f).withAlpha (0.97f), r.getY(),
                                                            theme().node.withAlpha (0.97f), r.getBottom()));
         g.fillRoundedRectangle (r, 9.0f);
-        drawModuleChip (g, kind, fam, { r.getX() + 5.0f, r.getCentreY() - 10.0f, 20.0f, 20.0f });
+        drawModuleChip (g, kind, fam, { r.getX() + 5.0f, r.getCentreY() - 10.0f, 20.0f, 20.0f }, custom);
         g.setColour (theme().text);
         g.setFont (juce::Font (juce::FontOptions (13.5f)));
         g.drawText (text, (int) r.getX() + 32, (int) r.getY(), (int) r.getWidth() - 38, (int) r.getHeight(), juce::Justification::centredLeft);

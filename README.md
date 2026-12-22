@@ -6,13 +6,15 @@ Plug your mic, music and apps into effects with cables, and send the sound where
 
 ![A circuit with animated cables](docs/images/main.png)
 
-> **Beta (0.9).** It works, but it has only been used on a few setups so far. Start with the volume low.
+> **Beta (0.10).** It works, but it has only been used on a few setups so far. Start with the volume low.
 
 ## What it does
 
 - **Cables, not menus.** Add boxes, connect them, and hear the result right away. Lights travel along the cables wherever sound flows, so you can see where it stops.
 - **Several devices at once.** Combine different microphones, inputs and outputs in the same circuit.
-- **22 built-in modules**, each with an on/off button and a help page. Effects come with presets.
+- **23 built-in modules**, each with an on/off button and a help page. Effects come with presets.
+- **Make your own modules**, without code (pick from more than 60 ready-made bricks) or with a small, simple language. Choose the settings, icon and colours.
+- **A free module shop.** Browse and install modules made by others, without an account. Publishing one needs a free GitHub account.
 - **Your VST3 plugins** can be used as boxes, next to the built-in modules.
 - **Sound over the network (VBAN).** Use a phone as a microphone, or exchange sound with Voicemeeter or another PC.
 - **Ready-made circuits** for streaming, podcasts, music and headphones.
@@ -20,7 +22,7 @@ Plug your mic, music and apps into effects with cables, and send the sound where
 
 | Folder | Modules |
 |---|---|
-| Inputs / outputs | Input, Output, VBAN Input, VBAN Output |
+| Inputs / outputs | Input, Output, VBAN Input, VBAN Output, System volume |
 | Mic and voice | Noise reduction, Gate, De-esser |
 | EQ and volume | 8-band EQ, 3-band EQ, Gain |
 | Dynamics | Compressor, Limiter, Multiband, Bass control |
@@ -35,6 +37,8 @@ Plug your mic, music and apps into effects with cables, and send the sound where
 | ![Gate, compressor and limiter](docs/images/dynamics.png) | ![Matrix theme](docs/images/matrix.png) |
 | **Settings** | **Built-in guide** |
 | ![Settings](docs/images/settings.png) | ![Guide](docs/images/guide.png) |
+| **Make a module: the sound** | **Make a module: the look** |
+| ![Bricks and their settings](docs/images/creator.png) | ![Colours, icon and style](docs/images/look.png) |
 
 ## Install
 
@@ -51,7 +55,11 @@ Needs 64-bit Windows. Developed and tested on Windows 11.
 - **It does not create virtual cables.** To send the sound to Discord, OBS or a game, you need a virtual audio cable such as [VB-CABLE](https://vb-audio.com/Cable/), then choose it in the Output box.
 - **Avoid loops.** Do not send the output back into the input: use headphones when a microphone is on.
 - **Bluetooth headsets:** using their microphone makes Windows switch them to low "phone call" quality.
-- **Your data stays on your PC.** Settings are in `%APPDATA%\PatchbayAudio`. The app only uses the network if you add a VBAN module.
+- **Your data stays on your PC.** Settings are in `%APPDATA%\PatchbayAudio`. The app only uses the network if you add a VBAN module or open the module shop (served by GitHub).
+
+## Modules made by others
+
+A module is a small text file (`.pbmodule`), not a program. Patchbay Audio checks it before using it, and it cannot open your files or use the network. Modules sent to the [shop](https://github.com/InWar1902/patchbay-modules) are checked automatically, then accepted by hand. A module can still be loud: keep the volume low the first time.
 
 ## Build it yourself
 

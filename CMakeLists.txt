@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(PatchbayAudio VERSION 0.9.0)
+project(PatchbayAudio VERSION 0.10.0)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -32,6 +32,7 @@ target_compile_definitions(PatchbayAudio PRIVATE
 
 target_link_libraries(PatchbayAudio PRIVATE
     juce::juce_audio_utils
+    juce::juce_cryptography
     juce::juce_dsp
     juce::juce_recommended_config_flags)
 

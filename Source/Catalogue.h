@@ -7,6 +7,7 @@
 #include "MusicEffects.h"
 #include "BassControl.h"
 #include "Vban.h"
+#include "SystemVolume.h"
 #include <algorithm>
 #include <cstring>
 
@@ -51,7 +52,8 @@ inline const std::vector<ModuleInfo>& catalogue()
         { "exciter", "Brillance",   "Couleur du son",      Family::fx,       &createModule<ExciterModule> },
         { "xfeed",   "Casque",      "Espace et stéréo",      Family::fx,       &createModule<CrossfeedModule> },
         { "output", "Sortie",      "Sorties",     Family::output, &createModule<OutputModule> },
-        { "vbanout", "VBAN Sortie", "Sorties",    Family::output, &createModule<VbanOutModule> }
+        { "vbanout", "VBAN Sortie", "Sorties",    Family::output, &createModule<VbanOutModule> },
+        { "sysvol", "Volume système", "Sorties",  Family::output, &createModule<SystemVolumeModule> }
     };
     return c;
 }

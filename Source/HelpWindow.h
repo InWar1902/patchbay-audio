@@ -3,6 +3,7 @@
 #include "Catalogue.h"
 #include "Look.h"
 #include "Help.h"
+#include "ModuleFile.h"
 
 // Fenetre "Guide des modules" : liste a gauche, explication a droite (a quoi ca sert, comment s'en servir, chaque reglage).
 
@@ -165,6 +166,10 @@ public:
             if (idx >= 0)
             {
                 drawModuleChip (g, h.kind, catalogue()[(size_t) idx].family, chip);
+            }
+            else if (juce::String (h.kind) == "pbmodule")
+            {
+                drawModuleChip (g, h.kind, Family::fx, chip, PbModule().colour);
             }
             else if (juce::String (h.kind) == "plugin")
             {
