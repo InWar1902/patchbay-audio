@@ -1,0 +1,9 @@
+# Dossiers de compilation et fichiers a distribuer (mis en ligne dans « Releases », pas dans le code)
+build/
+out/
+dist/
+.vs/
+.vscode/
+*.user
+selftest.txt
+diagnostic.txt
